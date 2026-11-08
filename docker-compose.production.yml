@@ -8,8 +8,11 @@ x-app: &app
     PORT: 3000
     DATABASE_URL: ${DATABASE_URL:?Set the internal PostgreSQL connection URL}
     REDIS_URL: redis://redis:6379
-    SHOPIFY_API_KEY: ${SHOPIFY_API_KEY:?Set the staging Shopify app key}
-    SHOPIFY_API_SECRET: ${SHOPIFY_API_SECRET:?Set the staging Shopify app secret}
+    # Either one app for every store, or SHOPIFY_APPS with one app per store, which
+    # is then the only source (.env.example). With neither, web and worker exit.
+    SHOPIFY_API_KEY: ${SHOPIFY_API_KEY:-}
+    SHOPIFY_API_SECRET: ${SHOPIFY_API_SECRET:-}
+    SHOPIFY_APPS: ${SHOPIFY_APPS:-}
     SHOPIFY_APP_URL: ${SHOPIFY_APP_URL:?Set the staging HTTPS app URL}
     SCOPES: read_products,write_products,read_inventory,write_inventory,read_locations
     SESSION_ENCRYPTION_KEY: ${SESSION_ENCRYPTION_KEY:?Set a persistent base64 32-byte key}

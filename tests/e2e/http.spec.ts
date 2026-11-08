@@ -1429,3 +1429,222 @@ test("forged product and inventory webhooks are rejected before persistence", as
     expect([400, 401]).toContain(result.status());
   }
 });
+
+/** A production server of its own, its fetch the Shopify stub, and what it printed. */
+function productionServer(port: number, env: Record<string, string>) {
+  let output = "";
+  const server = spawn(
+    process.execPath,
+    [
+      "--import",
+      "./tests/e2e/shopify-stub.mjs",
+      "scripts/serve.mjs",
+      "./build/server/index.js",
+    ],
+    {
+      env: {
+        ...process.env,
+        NODE_ENV: "production",
+        PORT: String(port),
+        LOG_LEVEL: "debug",
+        SHOPIFY_APP_URL: `http://127.0.0.1:${port}`,
+        SCOPES:
+          "read_products,write_products,read_inventory,write_inventory,read_locations",
+        SYNC_WRITE_ENABLED: "false",
+        INVENTORY_WRITE_ENABLED: "false",
+        ...env,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  server.stdout.on("data", (data) => (output += data));
+  server.stderr.on("data", (data) => (output += data));
+  const exited = new Promise<number | null>((resolve) =>
+    server.on("exit", resolve),
+  );
+  return { server, exited, output: () => output };
+}
+const PER_STORE_APPS = [
+  {
+    clientId: "first1-synthetic-http-app-key",
+    clientSecret: "synthetic-first-http-app-secret",
+    shops: ["first-http.myshopify.com"],
+  },
+  {
+    clientId: "secnd2-synthetic-http-app-key",
+    clientSecret: "synthetic-second-http-app-secret",
+    shops: ["second-http.myshopify.com"],
+  },
+];
+
+test("with one app per store, each store signs in through its own app, another app's delivery gets 401, and no part of the setting is printed", async () => {
+  test.setTimeout(60_000);
+  const port = 3214;
+  const base = `http://127.0.0.1:${port}`;
+  const setting = JSON.stringify(PER_STORE_APPS);
+  const legacy = ["synthetic-legacy-http-key", "synthetic-legacy-http-secret"];
+  const { server, output } = productionServer(port, {
+    SHOPIFY_APPS: setting,
+    SHOPIFY_API_KEY: legacy[0],
+    SHOPIFY_API_SECRET: legacy[1],
+  });
+  const answers: string[] = [];
+  const post = async (path: string, init: RequestInit) => {
+    const response = await fetch(`${base}${path}`, {
+      method: "POST",
+      redirect: "manual",
+      ...init,
+    });
+    answers.push(await response.clone().text());
+    return response;
+  };
+  const choose = (shop: string) =>
+    post("/auth/login", {
+      headers: { ...LOGIN_FORM, Origin: base, "User-Agent": BROWSER },
+      body: `shop=${shop}`,
+    });
+  try {
+    await expect
+      .poll(
+        () =>
+          fetch(`${base}/health`)
+            .then((response) => response.status)
+            .catch(() => 0),
+        { timeout: 20_000 },
+      )
+      .toBe(200);
+    for (const app of PER_STORE_APPS) {
+      const started = await choose(app.shops[0]);
+      expect(started.status).toBe(302);
+      const authorize = new URL(started.headers.get("location")!);
+      expect(authorize.hostname).toBe(app.shops[0]);
+      expect(authorize.searchParams.get("client_id")).toBe(app.clientId);
+    }
+    const unserved = await choose("stray-http.myshopify.com");
+    expect(unserved.status).toBe(200);
+    expect(unserved.headers.get("location")).toBeNull();
+    expect(answers.at(-1)).toContain("SyncPilot is not set up for this store");
+    const [first, second] = PER_STORE_APPS;
+    const deliveries: [string, string, unknown][] = [
+      [
+        "/webhooks/app/uninstalled",
+        "app/uninstalled",
+        { id: 1, myshopify_domain: second.shops[0] },
+      ],
+      [
+        "/webhooks/app/scopes_update",
+        "app/scopes_update",
+        { current: [], updated_at: new Date().toISOString() },
+      ],
+      ["/webhooks/products/update", "products/update", { id: 1 }],
+      [
+        "/webhooks/inventory/levels/update",
+        "inventory_levels/update",
+        { inventory_item_id: 1 },
+      ],
+      [
+        "/webhooks/privacy",
+        "shop/redact",
+        { shop_id: 1, shop_domain: second.shops[0] },
+      ],
+    ];
+    const deliver = (
+      path: string,
+      topic: string,
+      shop: string,
+      body: unknown,
+      secret: string,
+    ) => {
+      const raw = JSON.stringify(body);
+      return post(path, {
+        headers: {
+          "Content-Type": "application/json",
+          "X-Shopify-Shop-Domain": shop,
+          "X-Shopify-Topic": topic,
+          "X-Shopify-Webhook-Id": randomUUID(),
+          "X-Shopify-Api-Version": "2026-10",
+          "X-Shopify-Hmac-Sha256": createHmac("sha256", secret)
+            .update(raw)
+            .digest("base64"),
+        },
+        body: raw,
+      });
+    };
+    for (const [path, topic, body] of deliveries)
+      for (const [shop, secret] of [
+        [second.shops[0], first.clientSecret],
+        [second.shops[0], legacy[1]],
+        ["stray-http.myshopify.com", first.clientSecret],
+      ])
+        expect(
+          (await deliver(path, topic, shop, body, secret)).status,
+          `${path} ${shop}`,
+        ).toBe(401);
+    expect(
+      (
+        await deliver(
+          "/webhooks/products/update",
+          "products/update",
+          second.shops[0],
+          { id: 1 },
+          second.clientSecret,
+        )
+      ).status,
+    ).toBe(200);
+    await expect
+      .poll(() =>
+        output().includes("Each store is served by its own Shopify app"),
+      )
+      .toBe(true);
+    expect(output()).toContain('"clientId":"first1"');
+    expect(output()).toContain('"clientId":"secnd2"');
+    for (const secret of [
+      setting,
+      ...PER_STORE_APPS.flatMap((app) => [app.clientId, app.clientSecret]),
+      ...legacy,
+    ]) {
+      expect(output()).not.toContain(secret);
+      for (const answer of answers) expect(answer).not.toContain(secret);
+    }
+  } finally {
+    server.kill("SIGTERM");
+  }
+});
+
+test("a server refuses to start on a SHOPIFY_APPS it cannot use, and prints no part of it", async () => {
+  test.setTimeout(60_000);
+  const secret = "synthetic-refused-http-app-secret";
+  const clientId = "refsd3-synthetic-http-app-key";
+  const app = {
+    clientId,
+    clientSecret: secret,
+    shops: ["refused-http.myshopify.com"],
+  };
+  for (const [setting, reason] of [
+    [
+      `[{"clientId": "${clientId}", "clientSecret": "${secret}"`,
+      "SHOPIFY_APPS is not valid JSON.",
+    ],
+    [
+      JSON.stringify([app, { ...app, shops: ["refused-two.myshopify.com"] }]),
+      "SHOPIFY_APPS entry 2 repeats the client ID of an earlier entry.",
+    ],
+  ]) {
+    const { server, exited, output } = productionServer(3215, {
+      SHOPIFY_APPS: setting,
+    });
+    const ended = await Promise.race([
+      exited,
+      new Promise<"still running">((resolve) =>
+        setTimeout(() => resolve("still running"), 20_000),
+      ),
+    ]);
+    server.kill("SIGTERM");
+    expect(ended).not.toBe("still running");
+    expect(ended).not.toBe(0);
+    expect(output()).toContain(reason);
+    expect(output()).not.toContain(secret);
+    expect(output()).not.toContain(clientId);
+    expect(output()).not.toContain("SyncPilot web listening");
+  }
+});

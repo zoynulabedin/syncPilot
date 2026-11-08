@@ -200,7 +200,7 @@ export default function Stores() {
         <div className="sp-grid">
           <Section
             title="1. Request a connection"
-            description="Install this same app in both eligible development stores or stores in the same Shopify Plus organization before pairing."
+            description="Install SyncPilot in both stores before pairing. Each installation reaches only its own store, and pairing shares nothing until both owners approve."
           >
             <Form method="post" className="sp-stack">
               <Field
@@ -224,9 +224,9 @@ export default function Stores() {
                   required
                   disabled={!canManage}
                 />
-                I confirm these installations are eligible development stores or
-                belong to the same Shopify Plus organization, and both owners
-                authorize this connection.
+                I confirm these are the two stores to connect, each with its own
+                SyncPilot installation, and both owners authorize this
+                connection.
               </label>
               <div className="sp-actions">
                 <Submit intent="initiate" disabled={!canManage}>
@@ -265,8 +265,8 @@ export default function Stores() {
                   required
                   disabled={!canManage}
                 />
-                I authorize this pairing and confirm these stores are eligible
-                to share this custom app.
+                I authorize this pairing and confirm this store may share its
+                catalog and stock with the other store.
               </label>
               <div className="sp-actions">
                 <Submit intent="accept" disabled={!canManage}>
@@ -283,7 +283,7 @@ export default function Stores() {
       >
         {pairings.length === 0 ? (
           <EmptyState title="No pairing requests yet">
-            Create a request after the app is installed in your second
+            Create a request after SyncPilot is installed in your second
             authorized store.
           </EmptyState>
         ) : (

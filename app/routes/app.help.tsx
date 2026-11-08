@@ -19,10 +19,10 @@ export default function Help() {
             <div>
               <strong>Install and pair both stores</strong>
               <p>
-                Use the same app in eligible development stores or stores in the
-                same Shopify Plus organization. Each owner approves in their own
-                installation; the initiating owner confirms the accepted
-                invitation.
+                Install SyncPilot in each store. Each installation reaches only
+                its own store, and pairing shares nothing until both owners
+                approve: each in their own installation, then the initiating
+                owner confirms the accepted invitation.
               </p>
               <Link to="/app/stores">Open store pairing →</Link>
             </div>

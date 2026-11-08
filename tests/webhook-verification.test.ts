@@ -1,23 +1,34 @@
 import "@shopify/shopify-api/adapters/web-api";
 import { ApiVersion, LogSeverity, shopifyApi } from "@shopify/shopify-api";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { parseShopifyApps } from "../app/services/shopify-apps.server";
 import {
   parseShopifyTime,
   requireSignedShop,
   requireUninstallShop,
   verifyWebhook,
+  type WebhookApps,
 } from "../app/services/webhook-verification.server";
 
 const secret = "test-secret";
-const api = shopifyApi({
-  apiKey: "test-key",
-  apiSecretKey: secret,
-  apiVersion: ApiVersion.October26,
-  hostName: "app.test",
-  isEmbeddedApp: true,
-  logger: { level: LogSeverity.Error },
-});
+const library = (apiSecretKey: string, apiKey = "test-key") =>
+  shopifyApi({
+    apiKey,
+    apiSecretKey,
+    apiVersion: ApiVersion.October26,
+    hostName: "app.test",
+    isEmbeddedApp: true,
+    logger: { level: LogSeverity.Error },
+  });
+const api = library(secret);
+/** As the server builds it: a secret no one has, for a store no app serves. */
+const nobody = library(randomBytes(32).toString("base64url"), "no-app");
+/** One app for every store, as a server without SHOPIFY_APPS has. */
+const oneApp: WebhookApps = {
+  forShop: () => api.webhooks,
+  unserved: nobody.webhooks,
+};
 const shop = "verified.myshopify.com";
 function delivery(
   body: string,
@@ -39,10 +50,13 @@ function delivery(
     },
   });
 }
-const verify = (request: Request, topics = ["PRODUCTS_UPDATE"]) =>
-  verifyWebhook(api.webhooks, request, topics);
-const statusOf = (request: Request, topics?: string[]) =>
-  verify(request, topics).then(
+const verify = (
+  request: Request,
+  topics = ["PRODUCTS_UPDATE"],
+  apps = oneApp,
+) => verifyWebhook(apps, request, topics);
+const statusOf = (request: Request, topics?: string[], apps?: WebhookApps) =>
+  verify(request, topics, apps).then(
     () => 200,
     (error: unknown) => (error as Response).status,
   );
@@ -159,6 +173,159 @@ describe("webhook verification", () => {
     const webhook = await verify(delivery("{}"));
     expect(webhook.triggeredAt).toBeUndefined();
     expect(webhook.eventId).toBeUndefined();
+  });
+});
+
+describe("one app for each store", () => {
+  const FIRST = "first-store.myshopify.com";
+  const SECOND = "second-store.myshopify.com";
+  const UNKNOWN = "unknown-store.myshopify.com";
+  const configured = parseShopifyApps({
+    SESSION_ENCRYPTION_KEY: "synthetic",
+    SHOPIFY_APPS: JSON.stringify([
+      {
+        clientId: "synthetic-first-key",
+        clientSecret: "synthetic-first-secret",
+        shops: [FIRST],
+      },
+      {
+        clientId: "synthetic-second-key",
+        clientSecret: "synthetic-second-secret",
+        shops: [SECOND],
+      },
+    ]),
+  });
+  // Built as the server builds them: one instance for each app, chosen by store.
+  const instances = new Map(
+    configured.apps.map((app) => [app, library(app.apiSecretKey, app.apiKey!)]),
+  );
+  const perStore: WebhookApps = {
+    forShop: (named) => {
+      const app = configured.forShop(named);
+      return app && instances.get(app)!.webhooks;
+    },
+    unserved: nobody.webhooks,
+  };
+  const signedBy = (
+    appSecret: string,
+    named: string,
+    body = '{"id":1}',
+    headers: Record<string, string> = {},
+  ) =>
+    delivery(body, {
+      "X-Shopify-Hmac-Sha256": createHmac("sha256", appSecret)
+        .update(body)
+        .digest("base64"),
+      "X-Shopify-Shop-Domain": named,
+      ...headers,
+    });
+  const status = (request: Request) =>
+    statusOf(request, ["PRODUCTS_UPDATE"], perStore);
+
+  it("counts a signature only from the app that serves the store it names", async () => {
+    expect(await status(signedBy("synthetic-first-secret", FIRST))).toBe(200);
+    expect(await status(signedBy("synthetic-second-secret", SECOND))).toBe(200);
+    expect(await status(signedBy("synthetic-second-secret", FIRST))).toBe(401);
+    expect(await status(signedBy("synthetic-first-secret", SECOND))).toBe(401);
+    const webhook = await verify(
+      signedBy("synthetic-first-secret", "First-Store.MyShopify.com"),
+      ["PRODUCTS_UPDATE"],
+      perStore,
+    );
+    expect(webhook.shop).toBe(FIRST);
+  });
+
+  it("answers a store no app serves exactly as it answers a bad signature, so no route tells which stores exist", async () => {
+    const asked = vi.spyOn(nobody.webhooks, "validate");
+    const shapes: [string, (named: string) => Request][] = [
+      [
+        "signed by an app",
+        (named) => signedBy("synthetic-first-secret", named),
+      ],
+      [
+        "with a forged signature",
+        (named) =>
+          delivery("{}", {
+            "X-Shopify-Shop-Domain": named,
+            "X-Shopify-Hmac-Sha256": "forged",
+          }),
+      ],
+      [
+        "with no signature",
+        (named) => {
+          const request = delivery("{}", { "X-Shopify-Shop-Domain": named });
+          request.headers.delete("X-Shopify-Hmac-Sha256");
+          return request;
+        },
+      ],
+      [
+        "with no body",
+        (named) => signedBy("synthetic-first-secret", named, ""),
+      ],
+      [
+        "with a topic header missing",
+        (named) => {
+          const request = signedBy("synthetic-first-secret", named);
+          request.headers.delete("X-Shopify-Topic");
+          return request;
+        },
+      ],
+    ];
+    for (const [shape, request] of shapes) {
+      // SECOND is served, by an app whose secret none of these requests has.
+      const served = await status(request(SECOND));
+      expect(await status(request(UNKNOWN)), shape).toBe(served);
+      expect(await status(request("not a store")), shape).toBe(served);
+      expect(served, shape).not.toBe(200);
+    }
+    expect(asked).toHaveBeenCalled();
+    asked.mockRestore();
+  });
+
+  it("refuses a store no app serves even were its check to pass", async () => {
+    const accepting: WebhookApps = {
+      forShop: perStore.forShop,
+      unserved: instances.get(configured.forShop(FIRST)!)!.webhooks,
+    };
+    expect(
+      await statusOf(
+        signedBy("synthetic-first-secret", UNKNOWN),
+        ["PRODUCTS_UPDATE"],
+        accepting,
+      ),
+    ).toBe(401);
+  });
+
+  it("acts on a delivery only for the store whose app its signature held under", async () => {
+    // A library that reported a store other than the one its secret was chosen for.
+    const first = instances.get(configured.forShop(FIRST)!)!.webhooks;
+    const misreading: WebhookApps = {
+      forShop: (named) =>
+        named === FIRST
+          ? {
+              validate: async (params) => ({
+                ...(await first.validate(params)),
+                domain: SECOND,
+              }),
+            }
+          : perStore.forShop(named),
+      unserved: nobody.webhooks,
+    };
+    expect(
+      await statusOf(
+        signedBy("synthetic-first-secret", FIRST),
+        ["PRODUCTS_UPDATE"],
+        misreading,
+      ),
+    ).toBe(401);
+  });
+
+  it("with one app for every store, takes its signature for any store, as before", async () => {
+    expect(
+      await statusOf(
+        delivery("{}", { "X-Shopify-Shop-Domain": "any-other.myshopify.com" }),
+      ),
+    ).toBe(200);
   });
 });
 

@@ -96,6 +96,21 @@ type SessionStore = {
   storeSession(session: Session): Promise<boolean>;
 };
 export type AdminContext = { session: Session };
+type SignInApi = Pick<
+  Shopify,
+  "auth" | "clients" | "session" | "utils" | "config"
+>;
+/** The library instances sign-in may use, each only for the stores its app serves. */
+export type SignInApps = {
+  /** The instance of the app that serves this store, and none for a store no app serves. */
+  forShop(shop: string): SignInApi | undefined;
+  /** Reads a typed store domain, which needs no app's credentials. */
+  sanitizeShop(shop: string): string | null;
+  /** Only with one app for every store: its secret, for a server with no encryption key. */
+  cookieSecret?: string;
+};
+/** What login answers for a store this server has no app for. */
+export const UNSERVED_STORE = "UNSERVED_STORE" as const;
 
 const SIGN_IN_PROBLEMS = {
   EXPIRED:
@@ -231,23 +246,36 @@ const refused = (
   });
 
 export function createAdminAuth({
-  api,
+  apps,
   sessionStorage,
   appUrl,
 }: {
-  api: Pick<Shopify, "auth" | "clients" | "session" | "utils" | "config">;
+  apps: SignInApps;
   sessionStorage: SessionStore;
   appUrl: string;
 }) {
   const appOrigin = new URL(appUrl).origin;
   // These cookies outlive any one app's secret, and a signature made with that secret
   // itself could be asked of Shopify, which signs webhook bodies with it. Only a
-  // server with no encryption key, which production refuses to be, falls back to it.
+  // server with one app and no encryption key, which production refuses to be, falls
+  // back to it. With an app for each store there is no one secret to fall back on.
+  const serverKey = cookieSigningKey();
+  if (!serverKey && !apps.cookieSecret)
+    throw new Error(
+      "Configure SESSION_ENCRYPTION_KEY: it signs the browser's cookies for every app.",
+    );
   const cookieKey =
-    cookieSigningKey() ??
-    createHmac("sha256", api.config.apiSecretKey)
+    serverKey ??
+    createHmac("sha256", apps.cookieSecret!)
       .update("syncpilot/sign-in-cookies/v1")
       .digest("base64url");
+  /** The app that serves this store. Each caller has already refused a store none serves. */
+  const appFor = (shop: string) => {
+    const api = apps.forShop(shop);
+    if (!api)
+      throw new Error("No Shopify app on this server serves this store");
+    return api;
+  };
   const cookieOptions = {
     httpOnly: true,
     secure: true,
@@ -299,9 +327,12 @@ export function createAdminAuth({
   /**
    * This browser's session for a store. The row has to exist, so an uninstall ends it,
    * has to be this store's, and has to name a person, so the worker's offline session
-   * is never a way in. Another store's session is no business of this request.
+   * is never a way in. Another store's session is no business of this request, and a
+   * store no app here serves has none.
    */
   async function sessionFor(request: Request, shop: string) {
+    const api = apps.forShop(shop);
+    if (!api) return undefined;
     const id = await sessionIdFor(request, shop);
     if (!id) return undefined;
     const stored = await readable(sessionStorage.loadSession(id));
@@ -344,6 +375,7 @@ export function createAdminAuth({
 
   /** Only the stored facts: a token that is gone, narrowed or past refreshing. */
   async function offlineTokenUsable(shop: string) {
+    const api = appFor(shop);
     const offline = await readable(
       sessionStorage.loadSession(api.session.getOfflineId(shop)),
     );
@@ -387,6 +419,7 @@ export function createAdminAuth({
     returnTo: string,
     step: SignInStep = "online",
   ) {
+    const api = appFor(shop);
     if (!api.config.scopes?.toArray().length)
       throw new Error("Configure SCOPES so sign-in can ask for them.");
     const started = (await api.auth.begin({
@@ -436,8 +469,13 @@ export function createAdminAuth({
     return data({ problem: SIGN_IN_PROBLEMS[problem] }, { status });
   }
 
-  /** Given the whole query: a repeated shop then fails rather than choosing. */
-  async function signedByShopify(params: URLSearchParams) {
+  /**
+   * Given the whole query: a repeated shop then fails rather than choosing. Only the
+   * app that serves the store can have signed it, and a store none serves is not.
+   */
+  async function signedByShopify(shop: string, params: URLSearchParams) {
+    const api = apps.forShop(shop);
+    if (!api) return false;
     try {
       return await api.utils.validateHmac(
         params as unknown as Parameters<Shopify["utils"]["validateHmac"]>[0],
@@ -481,8 +519,10 @@ export function createAdminAuth({
         `${STATE_COOKIE_NAME}=${state}; ${STATE_COOKIE_NAME}.sig=${signature}`,
       );
     try {
+      // This store's own app checks the state cookie and the signature, and spends the
+      // code with its own credentials.
       return await withDeadline(
-        api.auth.callback({
+        appFor(shop).auth.callback({
           rawRequest: new Request(request.url, { headers }),
           expiring: true,
         }),
@@ -495,7 +535,7 @@ export function createAdminAuth({
       // The library says this for a bad signature and for a state that is not the
       // cookie's. With Shopify's signature on it, the cookie has moved on.
       if (error instanceof InvalidOAuthError)
-        return (await signedByShopify(new URL(request.url).searchParams))
+        return (await signedByShopify(shop, new URL(request.url).searchParams))
           ? overlapped(request, shop, "SUPERSEDED")
           : refuse("INVALID", 400, shop);
       if (
@@ -525,7 +565,9 @@ export function createAdminAuth({
     if (!("session" in exchanged)) return exchanged;
     const { session } = exchanged;
     // Shopify lets a person approve less than was asked for.
-    const everyScope = session.isScopeIncluded(api.config.scopes ?? "");
+    const everyScope = session.isScopeIncluded(
+      appFor(shop).config.scopes ?? "",
+    );
     if (
       session.shop !== shop ||
       session.isOnline !== (flow.step === "online") ||
@@ -660,7 +702,8 @@ export function createAdminAuth({
     deadlineMs: number,
   ): Promise<ShopifyAnswer> {
     try {
-      const client = new api.clients.Graphql({ session });
+      const { Graphql } = appFor(session.shop).clients;
+      const client = new Graphql({ session });
       const answer = await client.request<{ shop?: { id?: string } }>(
         SESSION_CHECK_QUERY,
         { signal: AbortSignal.timeout(deadlineMs) },
@@ -796,7 +839,7 @@ export function createAdminAuth({
         return null;
       }
       const shop = validShop(params.get("shop"));
-      if (!shop || !(await signedByShopify(params))) {
+      if (!shop || !(await signedByShopify(shop, params))) {
         logger.warn({ shop: shop ?? undefined }, "Signed app load refused");
         return data(
           {
@@ -828,11 +871,14 @@ export function createAdminAuth({
         .replace(/^https?:\/\//, "")
         .replace(/\/$/, "");
       const shop = validShop(
-        api.utils.sanitizeShop(
+        apps.sanitizeShop(
           domain.includes(".") ? domain : `${domain}.myshopify.com`,
         ),
       );
       if (!shop) return { shop: LoginErrorType.InvalidShop, typed };
+      // A store with no app here has nothing to sign in with, whether a link or the
+      // form named it, and whatever cookie this browser still holds for it.
+      if (!apps.forShop(shop)) return { shop: UNSERVED_STORE, typed };
       const returnTo = safeReturnPath(
         fields?.get("return_to") ?? url.searchParams.get("return_to"),
       );
@@ -872,7 +918,11 @@ export function createAdminAuth({
       const flow = (await flowCookie(shop).parse(
         request.headers.get("Cookie"),
       )) as SignInFlow | null;
+      // Only this server's own sign-in sets that cookie, and only for a store an app
+      // here serves, so a callback without it reads the same whichever store it names.
       if (flow?.shop !== shop) return overlapped(request, shop, "EXPIRED");
+      // A sign-in begun before this store's app was taken away: no app here can check it.
+      if (!apps.forShop(shop)) return refuse("INVALID", 400, shop);
       // A person's own token retires nothing that Shopify documents, so only the
       // offline grant takes the token lock. Nothing below runs under it, since
       // offlineAccessAlive wants it.

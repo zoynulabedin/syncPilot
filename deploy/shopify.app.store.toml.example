@@ -1,0 +1,60 @@
+# What each real store's own app needs: one app per store, every one served by the
+# same SyncPilot server and database. Create these apps only once the two-way sync
+# packages have shipped. This subscribes to inventory_items/update, and the route it
+# sends to, /webhooks/inventory/items/update, does not exist until then.
+#
+# For each store: create an app, choose Custom distribution for that one store with
+# "Allow multi-store installs for one Plus organization" cleared, copy this file to
+# shopify.app.<store>.toml, fill in its client ID and the shared domain, then run
+# `shopify app deploy --config <store>` and install from that store's own link. The
+# app's client ID and secret go in SHOPIFY_APPS on the server, with the store's domain.
+client_id = "REPLACE_WITH_THIS_STORES_APP_CLIENT_ID"
+name = "SyncPilot"
+application_url = "https://REPLACE_WITH_THE_SHARED_DOMAIN"
+embedded = false
+
+[build]
+automatically_update_urls_on_dev = false
+
+[auth]
+redirect_urls = ["https://REPLACE_WITH_THE_SHARED_DOMAIN/auth/callback"]
+
+# Final from the start, so a real store approves its scopes once. SCOPES on the server
+# must list exactly these.
+[access_scopes]
+scopes = "read_products,write_products,read_inventory,write_inventory,read_locations,write_files,read_publications,write_publications"
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+topics = ["app/uninstalled"]
+uri = "/webhooks/app/uninstalled"
+
+[[webhooks.subscriptions]]
+topics = ["app/scopes_update"]
+uri = "/webhooks/app/scopes_update"
+
+[[webhooks.subscriptions]]
+topics = ["products/create", "products/update", "products/delete"]
+uri = "/webhooks/products/update"
+
+[[webhooks.subscriptions]]
+topics = ["inventory_levels/update"]
+uri = "/webhooks/inventory/levels/update"
+
+[[webhooks.subscriptions]]
+topics = ["inventory_items/update"]
+uri = "/webhooks/inventory/items/update"
+
+[[webhooks.subscriptions]]
+compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
+uri = "/webhooks/privacy"
+
+# The app's own link from a product to its copy in the other store. An id value is
+# unique in a store, and only this app can change the definition.
+[product.metafields.app.sync_id]
+type = "id"
+name = "SyncPilot link"
+description = "Links this product to its copy in the other store. Set by SyncPilot."
+access.admin = "merchant_read"

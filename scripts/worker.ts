@@ -22,8 +22,41 @@ import {
   runWorkerOnce,
   scheduleReconciliations,
 } from "../app/services/sync-engine.server";
+import {
+  type ShopifyApps,
+  ShopifyAppsError,
+  shopifyApps,
+} from "../app/services/shopify-apps.server";
 
 const workerId = `worker:${randomUUID()}`;
+// App credentials it cannot use stop it here, as they stop the web, rather than
+// failing every job.
+let apps: ShopifyApps;
+try {
+  apps = shopifyApps();
+} catch (error) {
+  logger.fatal(
+    { workerId, code: "SHOPIFY_APPS_INVALID" },
+    error instanceof ShopifyAppsError
+      ? error.message
+      : "SHOPIFY_APPS could not be read",
+  );
+  process.exit(1);
+}
+// The library refuses to start the web without them, and the worker loads it only for
+// a job. Production's Compose file no longer demands them, since SHOPIFY_APPS will do,
+// so a deployment with neither stops here. Anywhere else it starts as before.
+if (
+  process.env.NODE_ENV === "production" &&
+  apps.only &&
+  (!apps.only.apiKey || !apps.only.apiSecretKey)
+) {
+  logger.fatal(
+    { workerId, code: "APP_CREDENTIALS_MISSING" },
+    "Set SHOPIFY_API_KEY and SHOPIFY_API_SECRET, or SHOPIFY_APPS with one app per store.",
+  );
+  process.exit(1);
+}
 let stopping = false;
 process.on("SIGINT", () => {
   stopping = true;

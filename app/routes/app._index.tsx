@@ -158,7 +158,7 @@ export default function Overview() {
                 <p className="sp-muted">
                   {workspace
                     ? "Your workspace is paired."
-                    : "Install the app in both eligible stores and complete pairing."}
+                    : "Install SyncPilot in both stores and complete pairing."}
                 </p>
               </div>
             </li>

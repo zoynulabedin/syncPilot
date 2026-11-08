@@ -13,6 +13,10 @@ type RequestOptions = {
   inventory?: boolean;
   execute?: GraphQLExecutor;
 };
+/** One store's token and client, through the app that serves it. */
+type OfflineAccess = NonNullable<
+  ReturnType<(typeof import("../shopify.server"))["offlineAccess"]>
+>;
 type Envelope<T> = {
   data?: T;
   errors?: { extensions?: { code?: string } }[];
@@ -29,8 +33,8 @@ const wait = (ms: number) =>
 /** The library's calls to the token endpoint take no signal, so this stands in. */
 export const TOKEN_DEADLINE_MS = 15_000;
 /**
- * unauthenticated.admin refreshes a token by itself within five minutes of expiry, and
- * takes no lock to do it. Starting a minute sooner leaves it nothing to do.
+ * A minute earlier than the library's own refresh would start, which took no lock and
+ * is no longer used: a request is never handed a token about to run out.
  */
 const REFRESH_WINDOW_MS = 6 * 60_000;
 const TOKEN_LOCK_CONNECTION_WAIT_MS = 5_000;
@@ -106,33 +110,32 @@ export function withOfflineTokenLock<T>(
  */
 async function refreshWhenDue(
   runtime: typeof import("../shopify.server"),
+  access: OfflineAccess,
   shop: string,
-) {
+): Promise<Session> {
   const load = () =>
-    runtime.sessionStorage
-      .loadSession(runtime.offlineAccess.id(shop))
-      .catch((error: unknown) => {
-        if (error instanceof UnreadableSessionError) return undefined;
-        throw error;
-      });
+    runtime.sessionStorage.loadSession(access.id).catch((error: unknown) => {
+      if (error instanceof UnreadableSessionError) return undefined;
+      throw error;
+    });
   const dueToken = (session: Session) =>
     session.isExpired(REFRESH_WINDOW_MS) ? session.refreshToken : undefined;
   const seen = await load();
   if (!seen) throw authorizationExpired();
-  if (!dueToken(seen)) return;
-  await withOfflineTokenLock(shop, async (stillHeld) => {
+  if (!dueToken(seen)) return seen;
+  return withOfflineTokenLock(shop, async (stillHeld) => {
     // The row again: another process may have renewed it during the wait.
     const stored = await load();
     if (!stored) throw authorizationExpired();
     const refreshToken = dueToken(stored);
-    if (!refreshToken) return;
+    if (!refreshToken) return stored;
     // Sent, and its answer read, only while the lock is held. A transaction past its
     // timeout has let the lock go, and anything Shopify said may have been overtaken
     // since, a 401 included, so it comes out as a retry. Shopify keeps the token it
     // was given usable until the newer one is used, so that retry is safe.
     await stillHeld();
     const answer = await withDeadline(
-      runtime.offlineAccess.refresh(shop, refreshToken),
+      access.refresh(refreshToken),
       TOKEN_DEADLINE_MS,
     ).then(
       (session) => ({ session }),
@@ -154,6 +157,7 @@ async function refreshWhenDue(
       );
     }
     await runtime.sessionStorage.storeSession(answer.session);
+    return answer.session;
   });
 }
 
@@ -180,14 +184,27 @@ export async function offlineExecutor(
       "The worker could not initialize Shopify. Check its app URL, API credentials and session encryption key.",
     );
   }
+  const access = runtime.offlineAccess(shop);
+  if (!access)
+    throw new SyncError(
+      "CONFIGURATION_ERROR",
+      "No Shopify app on this server serves this store. Add the store to SHOPIFY_APPS.",
+    );
   try {
-    await refreshWhenDue(runtime, shop);
-    const { admin } = await runtime.unauthenticated.admin(shop);
-    return (document, options) => admin.graphql(document, options);
+    const session = await refreshWhenDue(runtime, access, shop);
+    // Asked as the library's own admin client asks, without the refresh that client
+    // does by itself, with whichever app it was built for and no lock.
+    return async (document, { variables, signal }) =>
+      new Response(
+        JSON.stringify(
+          await access
+            .graphql(session)
+            .request(document, { variables, retries: 0, signal }),
+        ),
+      );
   } catch (error) {
     if (error instanceof SyncError) throw error;
-    // Nothing reached the Admin API: the database, the token lock running out of time,
-    // or the library's own refresh after a long stall here, with the status already lost.
+    // Nothing reached the Admin API: the database, or the token lock running out of time.
     throw new SyncError(
       "NETWORK_TIMEOUT",
       "SyncPilot could not load this store's Shopify access. The worker will retry.",

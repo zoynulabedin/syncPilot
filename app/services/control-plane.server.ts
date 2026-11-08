@@ -481,7 +481,7 @@ export async function confirmPairing(actor: Actor, input: unknown) {
       {
         sourceShop: request.initiatingShop,
         targetShop: request.destinationShop,
-        organizationEligibility: "ATTESTED_BY_BOTH_OWNERS",
+        eligibility: "ATTESTED_BY_BOTH_OWNERS",
       },
     );
     return { workspace, request: safePairing(verified) };

@@ -1,4 +1,5 @@
 import {
+  WEBHOOK_HEADER_NAMES,
   WebhookType,
   WebhookValidationErrorReason,
   type WebhookValidateParams,
@@ -14,6 +15,13 @@ import {
 
 type WebhookValidator = {
   validate: (params: WebhookValidateParams) => Promise<WebhookValidation>;
+};
+/** Each app's check, for the stores it serves, and one for a store none serves. */
+export type WebhookApps = {
+  /** The same object for every store one app serves. */
+  forShop(shop: string): WebhookValidator | undefined;
+  /** Holds a secret no one has, so nothing it checks can pass. */
+  unserved: WebhookValidator;
 };
 
 /**
@@ -55,14 +63,23 @@ export function rejectWebhook(
   return new Response(undefined, { status: 400, statusText: "Bad Request" });
 }
 
+const unauthorized = () =>
+  new Response(undefined, { status: 401, statusText: "Unauthorized" });
+
 /**
  * Verifies the body with the official library and nothing else. Status codes
  * match authenticate.webhook for a wrong method, a bad signature and missing
  * headers; unlike it, a failure to load or refresh the offline session cannot
  * occur, and a signed body that is not JSON is a 400 rather than a 500.
+ *
+ * Shopify signs the body and not the headers, so the store an unsigned header names
+ * chooses whose secret the signature must hold under: another app's signature for
+ * that store fails. A store no app serves is checked against a secret no one has,
+ * which answers exactly what a bad signature gets, so no route tells which stores
+ * this server serves.
  */
 export async function verifyWebhook(
-  webhooks: WebhookValidator,
+  apps: WebhookApps,
   request: Request,
   topics: readonly string[],
 ): Promise<VerifiedWebhook> {
@@ -75,18 +92,26 @@ export async function verifyWebhook(
     request,
     WEBHOOK_BODY_LIMIT,
     async (rawBody) => {
-      const check = await webhooks.validate({ rawBody, rawRequest: request });
+      // The headers the library reads this delivery by, chosen the way it chooses.
+      const headers = request.headers.get(
+        WEBHOOK_HEADER_NAMES[WebhookType.Events].hmac,
+      )
+        ? WEBHOOK_HEADER_NAMES[WebhookType.Events]
+        : WEBHOOK_HEADER_NAMES[WebhookType.Webhooks];
+      const app = apps.forShop(request.headers.get(headers.domain) ?? "");
+      const check = await (app ?? apps.unserved).validate({
+        rawBody,
+        rawRequest: request,
+      });
       if (!check.valid) {
         if (check.reason === WebhookValidationErrorReason.InvalidHmac)
-          throw new Response(undefined, {
-            status: 401,
-            statusText: "Unauthorized",
-          });
+          throw unauthorized();
         throw new Response(undefined, {
           status: 400,
           statusText: "Bad Request",
         });
       }
+      if (!app) throw unauthorized();
       // Subscriptions are webhook topics only; no Events subscription exists.
       if (check.webhookType !== WebhookType.Webhooks)
         throw rejectWebhook("WEBHOOK_TYPE_UNSUPPORTED", check);
@@ -103,6 +128,8 @@ export async function verifyWebhook(
       } catch {
         throw rejectWebhook("WEBHOOK_SHOP_INVALID", { topic });
       }
+      // The store it is acted on for is the one whose app the signature held for.
+      if (apps.forShop(shop) !== app) throw unauthorized();
       const triggeredAt = parseShopifyTime(check.triggeredAt);
       if (
         (check.triggeredAt && !triggeredAt) ||

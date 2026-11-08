@@ -24,6 +24,8 @@ import {
   logSignInLibraryMessage,
   PAGE_CHECK_RECORDS,
   safeReturnPath,
+  type SignInApps,
+  UNSERVED_STORE,
 } from "../app/services/admin-auth.server";
 import { storePath } from "../app/domain/store-binding";
 import { cookieSigningKey } from "../app/services/token-crypto.server";
@@ -31,9 +33,13 @@ import { cookieSigningKey } from "../app/services/token-crypto.server";
 const ORIGIN = "https://sync.example.invalid";
 const STORE = "x.myshopify.com";
 afterEach(() => vi.unstubAllEnvs());
-const api = (apiSecretKey: string, scopes?: string[]) =>
+const api = (
+  apiSecretKey: string,
+  scopes?: string[],
+  apiKey = "synthetic-key",
+) =>
   shopifyApi({
-    apiKey: "synthetic-key",
+    apiKey,
     apiSecretKey,
     apiVersion: ApiVersion.October26,
     ...(scopes ? { scopes } : {}),
@@ -42,6 +48,12 @@ const api = (apiSecretKey: string, scopes?: string[]) =>
     logger: { level: LogSeverity.Error, log: () => undefined },
     _logDisabledFutureFlags: false,
   });
+/** One app for every store, as a server without SHOPIFY_APPS has. */
+const oneApp = (instance: ReturnType<typeof api>): SignInApps => ({
+  forShop: () => instance,
+  sanitizeShop: (shop) => instance.utils.sanitizeShop(shop),
+  cookieSecret: instance.config.apiSecretKey,
+});
 /** A session cookie for a store, under whatever key a test says this server has. */
 const sessionCookie = async (key: string, shop = STORE) =>
   (
@@ -218,7 +230,7 @@ describe("the library's logging", () => {
 describe("configuration", () => {
   it("refuses to begin a sign-in that would ask for no permissions", async () => {
     const auth = createAdminAuth({
-      api: api("synthetic-secret"),
+      apps: oneApp(api("synthetic-secret")),
       sessionStorage: {
         loadSession: async () => undefined,
         storeSession: async () => true,
@@ -242,7 +254,7 @@ describe("a session store that is down", () => {
       .digest("base64url");
   const down = () =>
     createAdminAuth({
-      api: api("synthetic-secret", ["read_products"]),
+      apps: oneApp(api("synthetic-secret", ["read_products"])),
       sessionStorage: {
         loadSession: async () => {
           throw new Error("The session table is not there");
@@ -282,7 +294,7 @@ describe("the key that signs a browser's cookies", () => {
   const OTHER_KEY = Buffer.alloc(32, 9).toString("base64");
   const auth = (apiSecretKey: string) =>
     createAdminAuth({
-      api: api(apiSecretKey, ["read_products"]),
+      apps: oneApp(api(apiSecretKey, ["read_products"])),
       sessionStorage: {
         loadSession: async () => undefined,
         storeSession: async () => true,
@@ -338,7 +350,7 @@ describe("asking Shopify about a session when a page opens", () => {
     const asked: string[] = [];
     const real = api("synthetic-secret", SCOPES);
     const auth = createAdminAuth({
-      api: {
+      apps: oneApp({
         ...real,
         clients: {
           ...real.clients,
@@ -353,7 +365,7 @@ describe("asking Shopify about a session when a page opens", () => {
             };
           } as never,
         },
-      },
+      }),
       sessionStorage: {
         loadSession: async (id) => session(id),
         storeSession: async () => true,
@@ -442,18 +454,104 @@ describe("the app's credentials", () => {
       .filter((entry) => entry.isFile() && /\.(ts|tsx)$/.test(entry.name))
       .map((entry) => `${entry.parentPath}/${entry.name}`);
 
-  it("are read in one place, which one app per store will replace", () => {
-    const reads = [...sources("app"), ...sources("scripts")].flatMap((file) =>
-      [
-        ...readFileSync(file, "utf8").matchAll(
-          /env\.SHOPIFY_API_(?:KEY|SECRET)/g,
-        ),
-      ].map(() => file.replaceAll("\\", "/")),
+  const found = (pattern: RegExp) =>
+    [...sources("app"), ...sources("scripts")].flatMap((file) =>
+      [...readFileSync(file, "utf8").matchAll(pattern)].map(() =>
+        file.replaceAll("\\", "/"),
+      ),
     );
-    expect(reads).toEqual(["app/shopify.server.ts", "app/shopify.server.ts"]);
+
+  it("are read in one place, and an instance holding them is built in one place", () => {
+    expect(found(/env\.SHOPIFY_(?:API_KEY|API_SECRET|APPS)\b/g)).toEqual([
+      "app/services/shopify-apps.server.ts",
+      "app/services/shopify-apps.server.ts",
+      "app/services/shopify-apps.server.ts",
+    ]);
+    // Each app's instance, and the one for a store no app serves, whose secret is random.
+    expect(found(/\bshopifyApi\(/g)).toEqual([
+      "app/shopify.server.ts",
+      "app/shopify.server.ts",
+    ]);
+    // shopifyApp holds one app's credentials and refreshes tokens by itself.
+    expect(found(/\bshopifyApp\(|\bunauthenticated\.admin\(/g)).toEqual([]);
     const server = readFileSync("app/shopify.server.ts", "utf8");
-    expect(server).toMatch(/const appCredentials = \(\) => \(\{/);
-    expect([...server.matchAll(/\.\.\.appCredentials\(\)/g)].length).toBe(3);
+    expect(server).toMatch(
+      /export const appCredentials = \(shop: string\) =>\s*configured\.forShop\(shop\)/,
+    );
+  });
+});
+
+describe("one app for each store", () => {
+  const SCOPES = ["read_products"];
+  const FIRST = "first-store.myshopify.com";
+  const SECOND = "second-store.myshopify.com";
+  const instances: Record<string, ReturnType<typeof api>> = {
+    [FIRST]: api("synthetic-first-secret", SCOPES, "synthetic-first-key"),
+    [SECOND]: api("synthetic-second-secret", SCOPES, "synthetic-second-key"),
+  };
+  const perStore: SignInApps = {
+    forShop: (shop) => instances[shop],
+    sanitizeShop: (shop) => instances[FIRST].utils.sanitizeShop(shop),
+  };
+  const auth = () =>
+    createAdminAuth({
+      apps: perStore,
+      sessionStorage: {
+        loadSession: async () => undefined,
+        storeSession: async () => true,
+      },
+      appUrl: ORIGIN,
+    });
+  const choose = (shop: string) =>
+    auth()
+      .login(
+        new Request(`${ORIGIN}/auth/login`, { method: "POST" }),
+        new URLSearchParams({ shop }),
+      )
+      .catch((thrown: unknown) => thrown);
+
+  it("never signs cookies with an app's secret, so it does not start without the server's key", () => {
+    vi.stubEnv("SESSION_ENCRYPTION_KEY", "");
+    expect(() => auth()).toThrow("SESSION_ENCRYPTION_KEY");
+    vi.stubEnv(
+      "SESSION_ENCRYPTION_KEY",
+      Buffer.alloc(32, 7).toString("base64"),
+    );
+    expect(() => auth()).not.toThrow();
+  });
+
+  it("asks Shopify for each store with that store's own app", async () => {
+    vi.stubEnv(
+      "SESSION_ENCRYPTION_KEY",
+      Buffer.alloc(32, 7).toString("base64"),
+    );
+    for (const [shop, clientId] of [
+      [FIRST, "synthetic-first-key"],
+      [SECOND, "synthetic-second-key"],
+    ]) {
+      const started = (await choose(shop)) as Response;
+      expect(started.status).toBe(302);
+      const authorize = new URL(started.headers.get("Location")!);
+      expect(authorize.hostname).toBe(shop);
+      expect(authorize.searchParams.get("client_id")).toBe(clientId);
+    }
+  });
+
+  it("starts nothing for a store no app here serves, typed or linked, and says why", async () => {
+    vi.stubEnv(
+      "SESSION_ENCRYPTION_KEY",
+      Buffer.alloc(32, 7).toString("base64"),
+    );
+    const other = "third-store.myshopify.com";
+    expect(await choose(other)).toEqual({ shop: UNSERVED_STORE, typed: other });
+    expect(
+      await auth().login(new Request(`${ORIGIN}/auth/login?shop=${other}`)),
+    ).toEqual({ shop: UNSERVED_STORE, typed: other });
+    // A typing mistake is still one, for every store.
+    expect(await choose("not a store")).toMatchObject({ typed: "not a store" });
+    expect(await choose("not a store")).not.toMatchObject({
+      shop: UNSERVED_STORE,
+    });
   });
 });
 
