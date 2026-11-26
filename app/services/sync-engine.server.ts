@@ -1547,8 +1547,11 @@ export async function runWorkerOnce(workerId = workerIdentity) {
             "Catalog authorization was revoked.",
           );
       }
-      await executeCatalogImport(id, job.sourceShop, () =>
-        renew(job, workerId),
+      await executeCatalogImport(
+        id,
+        job.sourceShop,
+        () => renew(job, workerId),
+        { skipStock: payload.skipStock === true },
       );
     } else if (job.operation === "AUTO_PREVIEW")
       await processAutomaticPreview(job, () => renew(job, workerId));

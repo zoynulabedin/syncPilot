@@ -142,7 +142,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("the scheduler", () => {
     }
   });
 
-  it("leaves a dirty row for a product no link holds unscheduled: NEW_PRODUCT is package 4's", async () => {
+  it("schedules NEW_PRODUCT for a dirty row whose product no link holds (package 4), which drops a product that is gone", async () => {
     const f = await productPair();
     const stranger = gid("Product", "unlinked-1");
     await delivery(f.a, "PRODUCTS_CREATE", { resourceId: stranger });
@@ -151,10 +151,11 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("the scheduler", () => {
       await prisma.dirtyResource.findFirstOrThrow({
         where: { shopDomain: f.a, gid: stranger },
       }),
-    ).toMatchObject({ productMappingId: null, version: 1n, queuedVersion: 0n });
-    expect(
-      await prisma.syncJob.count({ where: { workspaceId: f.workspaceId } }),
-    ).toBe(0);
+    ).toMatchObject({ productMappingId: null, version: 1n, queuedVersion: 1n, processedVersion: 1n });
+    const jobs = await prisma.syncJob.findMany({ where: { workspaceId: f.workspaceId } });
+    expect(jobs.map((job) => [job.operation, job.status])).toEqual([
+      ["NEW_PRODUCT", "SUCCEEDED"],
+    ]);
   });
 
   it("marks queued only the rows it queued: the other store's row keeps its settle window", async () => {

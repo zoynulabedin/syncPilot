@@ -1,17 +1,26 @@
-import type { LoaderFunctionArgs } from "react-router";
-import { useLoaderData } from "react-router";
+import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
+import { useActionData, useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
 import { requireActor } from "../services/authorization.server";
 import { databaseNow } from "../services/database-clock.server";
 import { getOverview } from "../services/control-plane.server";
-import { pageLoader } from "../components/actions.server";
+import { copyStatus, retryFailed } from "../services/switch-on.server";
+import {
+  actionFailure,
+  pageLoader,
+  readActionForm,
+  textField,
+} from "../components/actions.server";
 import {
   EmptyState,
+  Form,
   Link,
   Metric,
+  Notice,
   Page,
   Section,
   Status,
+  Submit,
   Table,
   Time,
 } from "../components/ui";
@@ -23,6 +32,8 @@ export const loader = pageLoader(async ({ request }: LoaderFunctionArgs) => {
   const now = (await databaseNow()).getTime();
   return {
     ...overview,
+    // The first copy's status line, with Retry failed while a link is FAILED (section 9).
+    copy: overview.workspace ? await copyStatus(overview.workspace.id) : null,
     workerHealthy: overview.heartbeats.some(
       (heartbeat) =>
         heartbeat.status === "RUNNING" &&
@@ -31,8 +42,25 @@ export const loader = pageLoader(async ({ request }: LoaderFunctionArgs) => {
   };
 });
 
+export async function action({ request }: ActionFunctionArgs) {
+  const actor = requireActor(await authenticate.admin(request));
+  const form = await readActionForm(request);
+  try {
+    if (textField(form, "intent") === "retry-failed") {
+      const { retried } = await retryFailed(actor);
+      return { success: `${retried} products are being copied again.` };
+    }
+    return { error: "Choose a valid action." };
+  } catch (error) {
+    return actionFailure(error);
+  }
+}
+
 export default function Overview() {
+  const result = useActionData<typeof action>();
   const {
+    copy,
+    canManage,
     shop,
     workspace,
     stores,
@@ -60,6 +88,17 @@ export default function Overview() {
         </>
       }
     >
+      <Notice data={result} />
+      {copy && (
+        <Section title="First copy">
+          <p>{copy.line}</p>
+          {copy.retryFailed && canManage && (
+            <Form method="post">
+              <Submit intent="retry-failed">Retry failed</Submit>
+            </Form>
+          )}
+        </Section>
+      )}
       {!writesEnabled && (
         <s-banner tone="info">
           Write protection is on. You can import catalogs, verify mappings, and

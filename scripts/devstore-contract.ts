@@ -1,7 +1,10 @@
 /**
  * Contract tests on a development store (WPAS-v2 section 14, stage 4), the stock cases
  * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18;
- * and package 3's product field cases T8 and T13. Later packages add their cases here.
+ * package 3's product field cases T8 and T13; and package 4's copy cases, run as their
+ * own group after them when named with --copy-cases (scripts/lib/contract-copies.ts):
+ * T2 for creates and updates, T6, T7 for the marker and a resend, T10, T15, T17. Later
+ * packages add their cases here.
  *
  * It refuses unless `shop.plan.partnerDevelopment` is true on the named shop, and uses
  * only the one product it creates. Writes go through shopifyRequest with the run's own
@@ -12,7 +15,8 @@
  *
  *   SYNC_WRITE_ENABLED=true INVENTORY_WRITE_ENABLED=true \
  *     npm run contract:devstore -- --shop example-dev.myshopify.com [--location gid://shopify/Location/1]
- *     [--cases T1,T4] [--no-prompts] [--report contract-report.json]
+ *     [--cases T1,T4] [--copy-cases T2,T6,T7,T10,T15,T17|all] [--no-prompts]
+ *     [--report contract-report.json]
  */
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
@@ -31,60 +35,15 @@ import {
   caseT8,
   type Request as ProductRequest,
 } from "./lib/contract-products";
+import {
+  PREFLIGHT_QUERY,
+  PRODUCT_SET_MUTATION,
+} from "../app/domain/first-copy-operations";
+import { COPY_CASES, runCopyCase, type CopyCase } from "./lib/contract-copies";
 
-// Appendix A, verbatim: the preflight read, the create, the variant update, the delete.
-export const PREFLIGHT_QUERY = `#graphql
-  query SyncPilotPreflight {
-    shop {
-      id
-      myshopifyDomain
-      currencyCode
-      plan { partnerDevelopment shopifyPlus publicDisplayName }
-      resourceLimits { locationLimit maxProductOptions maxProductVariants }
-    }
-    productVariantsCount(limit: null) { count precision }
-    productsCount(limit: null) { count precision }
-    currentAppInstallation { accessScopes { handle } }
-  }
-`;
-const PRODUCT_SET_MUTATION = `#graphql
-  mutation SyncPilotProductSet($input: ProductSetInput!, $identifier: ProductSetIdentifiers, $synchronous: Boolean!, $variantsFirst: Int!, $mediaFirst: Int!) {
-    productSet(input: $input, identifier: $identifier, synchronous: $synchronous) {
-      product {
-        id
-        title
-        handle
-        status
-        descriptionHtml
-        vendor
-        productType
-        tags
-        updatedAt
-        seo { title description }
-        category { id }
-        options { id name position optionValues { id name } }
-        media(first: $mediaFirst, sortKey: POSITION) { nodes { id alt status mediaContentType } }
-        variants(first: $variantsFirst) {
-          nodes {
-            id
-            sku
-            price
-            compareAtPrice
-            taxable
-            inventoryPolicy
-            position
-            updatedAt
-            selectedOptions { name value optionValue { id } }
-            inventoryItem { id tracked requiresShipping measurement { weight { value unit } } }
-          }
-          pageInfo { hasNextPage endCursor }
-        }
-      }
-      productSetOperation { id status userErrors { code field message } }
-      userErrors { code field message }
-    }
-  }
-`;
+// Appendix A, verbatim: the preflight read and the create (package 4 keeps both in
+// first-copy-operations.ts), the variant update, the delete.
+export { PREFLIGHT_QUERY };
 const VARIANTS_UPDATE_MUTATION = `#graphql
   mutation SyncPilotVariantsUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
     productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) {
@@ -163,11 +122,15 @@ export type ContractDeps = {
   wait: (ms: number) => Promise<void>;
   now: () => Date;
   log: (line: string) => void;
+  /** The requestedQueryCost the client last saw for an operation (T15). */
+  cost?: (operation: string) => number | null;
 };
 export type ContractOptions = {
   shop: string;
   locationId?: string;
   cases?: string[];
+  /** Package 4's copy cases, run after the stock cases; "all" runs every one. */
+  copyCases?: string[];
   report?: string;
 };
 type Result = {
@@ -236,18 +199,31 @@ export async function runContract(
     throw new ContractRefused(`Unknown cases: ${unknown.join(", ")}.`);
   // T1 always runs first, whatever --cases says: no other write case runs without it.
   const cases = STOCK_CASES.filter((c) => c === "T1" || wanted.includes(c));
+  const copyWanted = (options.copyCases ?? []).map((c) => c.toUpperCase());
+  const copyCases: CopyCase[] = copyWanted.includes("ALL")
+    ? [...COPY_CASES]
+    : COPY_CASES.filter((c) => copyWanted.includes(c));
+  const unknownCopy = copyWanted.filter(
+    (c) => c !== "ALL" && !(COPY_CASES as readonly string[]).includes(c),
+  );
+  if (unknownCopy.length)
+    throw new ContractRefused(`Unknown copy cases: ${unknownCopy.join(", ")}.`);
 
   const location = options.locationId ?? (await firstLocation(shop, request));
   const startedAt = deps.now();
   const product = await createProduct(shop, request, deps.now());
   log(`Created test product ${product.id} (draft) at ${location}.`);
   const results: Result[] = [];
+  const copyResults: Awaited<ReturnType<typeof runCopyCase>>[] = [];
+  const copyProducts: string[] = [];
   const report = {
     shop,
     location,
     product: product.id,
     startedAt: startedAt.toISOString(),
     results,
+    copyResults,
+    copyProducts,
     productDeleted: false,
   };
   const deny = product.variants.find((v) => v.inventoryPolicy === "DENY")!;
@@ -278,6 +254,26 @@ export async function runContract(
         break;
       }
     }
+    const stopped = results.some((r) => r.case === "T1" && r.status !== "PASS");
+    for (const name of stopped ? [] : copyCases) {
+      log(`Running copy case ${name}.`);
+      const result = await runCopyCase(
+        name,
+        {
+          request: (document, variables, options) =>
+            request(shop, document, variables, options) as never,
+          deliveries: (since, ids) => deps.deliveries(shop, since, ids),
+          ask: deps.ask,
+          wait: deps.wait,
+          now: deps.now,
+          cost: deps.cost ?? (() => null),
+          location,
+        },
+        copyProducts,
+      );
+      copyResults.push(result);
+      log(`${name} (copy): ${result.status}`);
+    }
   } finally {
     if (switches.DELETE) {
       const data = (await request(
@@ -294,6 +290,16 @@ export async function runContract(
         ? `Deleted the test product ${product.id}.`
         : `Delete the draft test product ${product.id} by hand in ${shop}.`,
     );
+    for (const id of copyProducts) {
+      if (switches.DELETE)
+        await request(
+          shop,
+          PRODUCT_DELETE_MUTATION,
+          { input: { id }, synchronous: true },
+          { trigger: "owner", kind: "delete" },
+        );
+      else log(`Delete the copy-case product ${id} by hand in ${shop}.`);
+    }
     if (options.report)
       writeFileSync(options.report, JSON.stringify(report, null, 2));
   }
@@ -831,6 +837,10 @@ function parseArguments(
       ?.split(",")
       .map((c) => c.trim())
       .filter(Boolean),
+    copyCases: value("--copy-cases")
+      ?.split(",")
+      .map((c) => c.trim())
+      .filter(Boolean),
     report: value("--report") ?? `contract-report-${shop}-${Date.now()}.json`,
     prompts: !argv.includes("--no-prompts"),
   };
@@ -838,7 +848,7 @@ function parseArguments(
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
-  const [{ shopifyRequest }, { default: prisma }] = await Promise.all([
+  const [{ shopifyRequest, requestedCost }, { default: prisma }] = await Promise.all([
     import("../app/services/shopify-client.server"),
     import("../app/db.server"),
   ]);
@@ -867,6 +877,7 @@ async function main() {
       wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       now: () => new Date(),
       log: (line) => console.log(line),
+      cost: requestedCost,
     });
     console.log(JSON.stringify(report, null, 2));
     console.log(`Report written to ${options.report}.`);

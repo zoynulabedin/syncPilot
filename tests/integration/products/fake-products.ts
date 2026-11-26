@@ -34,6 +34,8 @@ export type FakeProduct = {
   updatedAt: number;
   stock: number;
   variants: { id: string; size: string; item: string }[];
+  /** A kind the copy never sends (package 4's new-product path excludes it). */
+  giftCard?: boolean;
 };
 export type Call = {
   shop: string;
@@ -302,6 +304,36 @@ export class FakeShopify {
                     id: variant.id,
                     selectedOptions: [{ name: "Size", value: variant.size }],
                     inventoryItem: { id: variant.item, tracked: true },
+                  })),
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              }
+            : null,
+        };
+      }
+      case "SyncPilotNewProductClassify": {
+        // Package 4's new-product path: a product no link holds is classified live.
+        const product = store.get(String(variables.id));
+        return {
+          product: product
+            ? {
+                id: product.id,
+                createdAt: new Date(product.updatedAt).toISOString(),
+                updatedAt: new Date(product.updatedAt).toISOString(),
+                handle: product.handle,
+                title: product.title,
+                status: product.status,
+                isGiftCard: !!product.giftCard,
+                combinedListingRole: null,
+                hasVariantsThatRequiresComponents: false,
+                requiresSellingPlan: false,
+                variantsCount: { count: product.variants.length, precision: "EXACT" },
+                marker: null,
+                variants: {
+                  nodes: product.variants.map((variant) => ({
+                    id: variant.id,
+                    sku: null,
+                    selectedOptions: [{ name: "Size", value: variant.size }],
                   })),
                   pageInfo: { hasNextPage: false, endCursor: null },
                 },

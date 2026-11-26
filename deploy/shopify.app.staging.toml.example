@@ -11,7 +11,7 @@ automatically_update_urls_on_dev = false
 redirect_urls = ["https://REPLACE_WITH_STAGING_DOMAIN/auth/callback"]
 
 [access_scopes]
-scopes = "read_products,write_products,read_inventory,write_inventory,read_locations"
+scopes = "read_products,write_products,read_inventory,write_inventory,read_locations,write_files,read_publications,write_publications"
 
 [webhooks]
 api_version = "2026-10"
@@ -33,5 +33,15 @@ topics = ["inventory_levels/update"]
 uri = "/webhooks/inventory/levels/update"
 
 [[webhooks.subscriptions]]
+topics = ["inventory_items/update"]
+uri = "/webhooks/inventory/items/update"
+
+[[webhooks.subscriptions]]
 compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
 uri = "/webhooks/privacy"
+
+# The app's own link from a product to its copy in the other store (WPAS-v2 section 8).
+# An id value is unique in a store; the switch-on checks refuse without it.
+[product.metafields.app.sync_id]
+name = "SyncPilot link id"
+type = "id"

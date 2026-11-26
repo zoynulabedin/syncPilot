@@ -50,23 +50,35 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product sweeps", () => {
     ).toBeGreaterThanOrEqual(4);
   });
 
-  it("the full sweep marks a link whose product the store no longer lists, and the pass holds the delete; an unknown product waits", async () => {
+  it("the full sweep marks a link whose product the store no longer lists, and the pass holds the delete; an unknown product takes the new-product path", async () => {
     const f = await productPair({ sweeps: true });
     const kept = await twins(f);
     const lost = await twins(f);
     fake.stores.get(f.b)!.delete(lost.b.id);
-    const stranger = fake.product(f.a, { title: "Not linked" });
+    // A kind the copy never sends, so the new-product path ends at its exclusion.
+    const stranger = fake.product(f.a, { title: "Not linked", giftCard: true });
+    await settle(clock);
+    // NEW_PRODUCT settles until the product is 30 s old (5.3 step 4).
+    await advance(clock, 60_000);
     await settle(clock);
     expect(await reload(lost.link.id)).toMatchObject({
       state: "DELETE_HELD",
       deletedSide: "B",
     });
     expect((await reload(kept.link.id)).state).toBe("ACTIVE");
+    const excluded = await prisma.productMapping.findFirstOrThrow({
+      where: { workspaceId: f.workspaceId, sourceProductGid: stranger.id },
+    });
+    expect(excluded).toMatchObject({
+      state: "EXCLUDED",
+      holdReason: "GIFT_CARD",
+      targetProductGid: null,
+    });
     expect(
       await prisma.dirtyResource.findFirstOrThrow({
         where: { shopDomain: f.a, gid: stranger.id },
       }),
-    ).toMatchObject({ productMappingId: null, queuedVersion: 0n });
+    ).toMatchObject({ productMappingId: excluded.id });
     expect(fake.mutations()).toEqual([]);
   });
 

@@ -29,6 +29,8 @@ import {
 } from "../app/services/stock-lane.server";
 import { purgeSyncRows } from "../app/services/sync-purge.server";
 import { runProductSchedulerOnce } from "../app/services/product-scheduler.server";
+// Registers every two-way job handler, the switch-on preview's included.
+import "../app/services/two-way-jobs.server";
 import { writeGates } from "../app/domain/write-gates";
 import {
   type ShopifyApps,
