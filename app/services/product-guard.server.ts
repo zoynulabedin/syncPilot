@@ -40,6 +40,20 @@ export function activeLinks(tx: Tx, workspaceId: string, pair: StorePair) {
   });
 }
 
+/** The pair's ACTIVE variant rows of ACTIVE links. */
+export function activeVariants(tx: Tx, workspaceId: string, pair: StorePair) {
+  const shops = [pair.sourceShop, pair.targetShop];
+  return tx.variantMapping.count({
+    where: {
+      workspaceId,
+      state: "ACTIVE",
+      sourceShopDomain: { in: shops },
+      targetShopDomain: { in: shops },
+      productMapping: { state: "ACTIVE" },
+    },
+  });
+}
+
 export type Reservation = { kind: GuardKind; side: Side; units: number };
 
 /**
@@ -63,6 +77,7 @@ export async function reserveGuard(
   const refused = new Set<string>();
   let changed = false;
   let links: number | undefined;
+  let variants: number | undefined;
   for (const { kind, side, units } of input.reservations) {
     const key = holdKey(kind, side);
     const hold = holds[key];
@@ -79,7 +94,10 @@ export async function reserveGuard(
       continue;
     }
     links ??= await activeLinks(tx, automation.workspaceId, pair);
-    const windows = pairWindows(kind, { links }, automation.limits);
+    // Prices and variant removals scale with the pair's active variants (package 5).
+    if (kind === "PRICES" || kind === "VARIANT_REMOVALS")
+      variants ??= await activeVariants(tx, automation.workspaceId, pair);
+    const windows = pairWindows(kind, { links, variants }, automation.limits);
     let over: { count: number; limit: number } | null = null;
     for (const window of windows) {
       const since = bucketStart(new Date(now.getTime() - window.windowMs));

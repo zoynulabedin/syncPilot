@@ -1,7 +1,8 @@
 /**
  * Contract tests on a development store (WPAS-v2 section 14, stage 4), the stock cases
  * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18;
- * and package 3's product field cases T8 and T13. Later packages add their cases here.
+ * and package 3's product field cases T8 and T13; package 5's T7R, T7's rewrite part.
+ * Later packages add their cases here.
  *
  * It refuses unless `shop.plan.partnerDevelopment` is true on the named shop, and uses
  * only the one product it creates. Writes go through shopifyRequest with the run's own
@@ -31,6 +32,7 @@ import {
   caseT8,
   type Request as ProductRequest,
 } from "./lib/contract-products";
+import { caseT7Rewrite, type RewriteRequest } from "./lib/contract-variants";
 
 // Appendix A, verbatim: the preflight read, the create, the variant update, the delete.
 export const PREFLIGHT_QUERY = `#graphql
@@ -122,6 +124,8 @@ export const STOCK_CASES = [
   "T3",
   "T4",
   "T5",
+  // T7's rewrite part (package 5); T7's marker and resend parts are package 4's.
+  "T7R",
   "T8",
   "T11",
   "T12",
@@ -493,6 +497,29 @@ async function runCase(name: Case, ctx: CaseContext): Promise<Result> {
       trigger: "owner",
     }) as Promise<T>) as ProductRequest;
   switch (name) {
+    case "T7R": {
+      // "Use store A's" through identifier.id: matched variants keep ids, items, stock.
+      if (!writeGates().DELETE)
+        return {
+          case: name,
+          status: "SKIPPED",
+          details: {
+            reason:
+              "needs PRODUCT_DELETE_ENABLED=true for this run: a rewrite removes any variant its list omits",
+          },
+        };
+      const rewrite = (<T>(document: string, variables: Record<string, unknown>) =>
+        deps.request(ctx.shop, document, variables, {
+          trigger: "owner",
+          inventory: true,
+        }) as Promise<T>) as RewriteRequest;
+      const { pass, result } = await caseT7Rewrite(
+        rewrite,
+        ctx.product.id,
+        async (variantItem) => (await tools.read(variantItem)).available,
+      );
+      return { case: name, status: pass ? "PASS" : "FAIL", details: result };
+    }
     case "T8": {
       // Product field round trips; a pass's SEO input must keep the untouched sub-field.
       const trips = await caseT8(products, ctx.product.id);
