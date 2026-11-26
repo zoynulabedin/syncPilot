@@ -171,7 +171,7 @@ export default function Products() {
       <ReadOnly canManage={canManage} />
       <Section
         title="Catalog"
-        description="Imports only read Shopify. Synchronization changes require a separate reviewed plan."
+        description="Imports only read Shopify. Changes are written by automatic sync, once an owner turns it on."
       >
         <Form method="get" className="sp-search">
           <Field name="store" label="Store">

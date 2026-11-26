@@ -1,6 +1,6 @@
 # Decisions and open requirements
 
-Date: 2026-11-03. Branch: `main` at `f8a83f2`, with today's changes uncommitted.
+Date: 2026-11-26 for the two-way sync lines (11, 12, 13, 21, 22, 35, as `docs/design/WPAS-v2.md` section 2.5 requires); the rest dates from 2026-11-03. Branch: `feat/complete-syncpilot`, local commits, not pushed or deployed.
 
 ## Implemented choices
 
@@ -8,9 +8,9 @@ Date: 2026-11-03. Branch: `main` at `f8a83f2`, with today's changes uncommitted.
 - Use online Shopify owner identity for management, offline per-shop sessions for workers, and explicit staff membership with two roles: `VIEWER` (read-only) and `OPERATOR` (can also prepare imports, dry runs and reconciliation comparisons). Owner authority is never delegated.
 - Require both owners to attest distribution eligibility, a destination challenge acceptance and source confirmation. No organization API verification is claimed.
 - PostgreSQL is the durable queue/outbox authority. Redis is provisioned, not a second source of job truth.
-- Owner approval applies to exact plans. No standing/unattended write consent is inferred from pairing or policy activation. The only standing consent is an explicit owner grant on `/app/automatic-sync`, bounded in time, runs and changes, limited to descriptive product fields and gated by `AUTOMATIC_SYNC_ENABLED`.
-- Support safe targeted existing-product fields and prices first. Destructive/list-structure operations remain unsupported.
-- Inventory supports one explicit authoritative source and available quantities. No shared-pool formula or bidirectional stock behavior is invented.
+- Two-way sync is turned on once per pair by a store owner, from a preview on `/app/automatic-sync` (Start, with two audited statements: nothing else writes stock or products, and the last unit can be oversold). After that, changes are written without per-change approval: stops on abnormally large changes replace plan approval (spec 6.6 line 425), every automatic overwrite is logged, and the owner can Pause, Resume, Sync now and Turn off. Writes also need the deployment switches `SYNC_WRITE_ENABLED`, `INVENTORY_WRITE_ENABLED`, `AUTOMATIC_SYNC_ENABLED` and, for deletes, `PRODUCT_DELETE_ENABLED`, each exactly `true`. Exact-plan approval stays only for pairs whose automation is OFF; the bounded consent of 2026-11-03 is left unused. Deploying, turning on switches and pairing are still asked of the project owner each time.
+- Products sync both ways after a first copy into the empty store: fields, tags, prices, variants (added and removed), images and new products; on a field both stores changed, the newer `updatedAt` wins and the overwrite is logged. Deletes cross with a 10-minute grace, a last copy, rolling limits, `PRODUCT_DELETE_ENABLED` and a standing approval per direction, which replaces per-delete review; archiving is an ordinary synced status. Option renames, new options and reorders hold as STRUCTURE_HOLD for "Use store A's" or "Use store B's". Metafields, collections and markets are out of scope.
+- Stock is mirrored both ways (spec Mode D, written out in `docs/design/WPAS-v2.md` section 4): one agreed number per matched variant and mapped location, each store moved to it with an idempotent adjustment and a compare-and-swap. Spec 6.3's `sum(allocations) <= physical` is deliberately not met: both stores advertise the whole number, which can oversell the last unit (spec line 362, Help, the Start statement). A safety buffer is refused on two-way pairs, because mirrored both ways it walks stock down. The owner's location map in the preview is the approval for activating and tracking at mapped locations.
 - Request budgets are enforced only after Shopify authentication (per shop and user for admin, per shop for catalog webhooks). The app never trusts forwarding headers; per-IP and flood limits belong to the reverse proxy.
 - PostgreSQL must run with session `TimeZone` UTC. The app refuses to become ready and the worker refuses to start otherwise; it never changes database settings itself.
 - Local Compose binds PostgreSQL (default 5432) and Redis (default 6380) to loopback; ports are overridable in `.env`. Deployment flags stay false.
@@ -18,8 +18,8 @@ Date: 2026-11-03. Branch: `main` at `f8a83f2`, with today's changes uncommitted.
 ## Owner decisions recorded 2026-11-03
 
 - Build the owner-facing automatic-sync page (done).
-- Remove the unused structural catalog-operation code and its settings, but keep the `CatalogOperation` table in the schema (unused; privacy erasure still clears it). Structural catalog adapters stay unsupported.
-- Keep stock pools as a manual planning ledger: no Shopify quantity writes, no order or sales import. It does not prevent overselling.
+- The unused structural catalog-operation code stays removed and the `CatalogOperation` table stays unused (privacy erasure still clears it). Creates, variants, images and deletes are built by the two-way sync's own operations (Appendix A of the design), each gated by `WRITE_GATES`.
+- Stock pools are hidden from navigation and unused (postponed by the project owner): their allocation rule refuses both stores holding the same stock, which two-way mirroring needs. Sync Rules and Reconciliation are hidden too; their code stays for pairs whose automation is OFF.
 - Do not split `control-plane.server.ts` or `sync-engine.server.ts`; today's changes to them are formatting plus the listed fixes.
 - The owner is updating the `shopify.app.toml` application/redirect URL placeholders and access scopes; they are not done yet.
 
@@ -32,7 +32,7 @@ The added field adapters cover selected SEO title/description, SKU, taxability a
 ## Activation decisions still required
 
 - If the owner later requests pairing, confirm distribution eligibility and obtain both actual owners' approvals then. The current separate-store decision remains in force.
-- Define physical stock authority and how destination sales feed that authority; identify exact inventory locations and whether stock pools are shared or independent. The manual ledger does not answer this.
+- Decided 2026-11-08 without a client question (design section 16): both stores sell one shared physical stock, and each mapped location pair holds one number, one to one, never a total. A location left unmapped is shown with its stock and is not mirrored.
 - Approve field ownership, currency handling, buffers and the selected pilot resources.
 - Supply staging domain/app configuration, hosting access, secrets, reverse-proxy rate limits, alert destination and backup owner.
 - Decide whether and when to enable automatic sync after a live pilot, and whether a HELD apply (unknown outcome) should stop a consent.
@@ -40,7 +40,24 @@ The added field adapters cover selected SEO title/description, SKU, taxability a
 
 These are explicit release boundaries. Do not label the full master specification or production deployment complete until their empirical gates pass.
 
+## Spec conflicts for two-way sync (WPAS-v2 section 2.5)
+
+The client's requirements decide scope. These lines of `SYNCPILOT_MASTER_DEVELOPMENT_PROMPT.md` are overridden or read differently:
+
+- 78, 316 (one-way first): two-way now, by the project owner's instruction of 2026-11-07, which reverses the first list's "B does not sync back". No question goes to the client.
+- 354, 364 (not a two-way copy; Mode D only with an exact model): the design's section 4 is that model. Differences are merged, numbers are not copied.
+- 362, 6.3 (`sum(allocations) <= physical`): deliberately not met; both stores advertise the whole number, which can oversell. The client accepts it by ticking its statement at Start.
+- 374 (safety buffers): refused on two-way pairs.
+- 391 (no hard guarantee on overselling): honoured; Help states it.
+- 373 (no silent activation): the owner's location map in the preview is the approval; activation only at mapped locations; the preview says tracking follows.
+- 329, 856, 982, 1104 (delete and archive default to HOLD): a standing approval per direction, with grace, guard and last copy; archive is an ordinary synced status.
+- 330, 993, 1104 (never overwrite silently; approval for high-impact changes): overwritten automatically and logged on the Overwritten tab; the stops replace plan approval.
+- 296-310 (metafields, collections, markets): out of scope.
+- 437-441, 459 (Redis and BullMQ): PostgreSQL stays the queue.
+
 ## Two-way sync build deviations
 
 - Stock lane, section 6 ("work keys, up to 4 at a time per shop"): a pass works its claimed keys one after another. Reads are grouped by store and location and run in parallel, so the Shopify calls are batched; only the per-key transactions and writes are sequential. A reviewer judged this acceptable as long as it is logged here. It is not changed.
 - Stock lane, section 4.2 Finish: a key whose pass did nothing (no op resent or read, no read tried, no write tried, no signal arrived, and nothing became due that the pass did not try) waits a would-write retry (60 s) before what was already due wakes it again; a wait for a store's backoff keeps its own time, and a new signal still wakes the key at once. This keeps a key that wakes with nothing to do, such as a re-baseline key whose other store reads as gone, from filling every claim of 25 keys, while the claim order stays lowest `agreed` first, then oldest `wakeAt`.
+- Package 8, dashboard: Needs a look keeps the old address `/app/conflicts`, so links and tests keep working; its menu entry and title are "Needs a look". Section 9 puts the links in every state on Mappings and the per-level stock view on Inventory; they are two new pages instead, Synced products (`/app/links`) and Stock levels (`/app/stock`), next to those two in the menu, so the older import and mapping pages stay as they are.
+- Package 8, dashboard: a FAILED link's Retry is Retry failed, which copies every FAILED link of the pair again; there is no per-link retry service. The first copy's allowance hold, released by Let these through, raises the run's allowance for the rest of the run rather than for 60 minutes, because the copy step reads no expiry; held new products get the usual 60-minute allowance.

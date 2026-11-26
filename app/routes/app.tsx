@@ -29,18 +29,18 @@ export const links: LinksFunction = () => [
 ];
 
 // Polaris's own navigation component renders only in the Shopify admin's shell.
+// Sync Rules, Stock pools and Reconciliation are hidden, not removed (WPAS-v2 section 9).
 const PAGES = [
   { to: "/app", label: "Overview", end: true },
   { to: "/app/stores", label: "Stores" },
   { to: "/app/products", label: "Products" },
   { to: "/app/inventory", label: "Inventory" },
-  { to: "/app/stock-pools", label: "Stock pools" },
+  { to: "/app/stock", label: "Stock levels" },
   { to: "/app/mappings", label: "Mappings" },
-  { to: "/app/rules", label: "Sync Rules" },
+  { to: "/app/links", label: "Synced products" },
   { to: "/app/automatic-sync", label: "Automatic sync" },
   { to: "/app/activity", label: "Activity" },
-  { to: "/app/conflicts", label: "Conflicts & approvals" },
-  { to: "/app/reconciliation", label: "Reconciliation" },
+  { to: "/app/conflicts", label: "Needs a look" },
   { to: "/app/settings", label: "Settings & audit" },
   { to: "/app/help", label: "Help" },
 ];

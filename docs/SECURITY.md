@@ -1,6 +1,6 @@
 # SyncPilot security boundaries and release conditions
 
-This implementation is an approval-based synchronization system. It is not evidence of production acceptance, unattended automatic stock synchronization, or a guarantee against overselling across independent Shopify checkouts. The only standing consent is an explicit, bounded owner grant for descriptive product fields, behind its own deployment switch. Deployment write switches remain off until the operator completes the development-store acceptance gates.
+Updated 2026-11-26 for the two-way sync (`docs/design/WPAS-v2.md`). SyncPilot writes products and stock to both stores of a pair without per-change approval, once a store owner has turned the pair on from a preview, under the four deployment switches, the stops and the owner's controls. This is not evidence of production acceptance, and nothing in the two-way sync has run on a Shopify store. It cannot guarantee against overselling the last unit across the two stores' checkouts. Deployment write switches remain off until the project owner approves each rollout stage.
 
 ## Trust boundaries
 
@@ -20,7 +20,19 @@ Both-owner attestation is recorded as attestation. This application does not cla
 
 A store ownership transfer requires disconnect/re-pair to establish new owner approval records. SyncPilot does not detect a transfer: until disconnect, the former owner's `OWNER` membership stays active and automatic consent they granted still passes the worker's owner check. Disconnect revokes pair/memberships, pauses policies, revokes automatic consents, revokes pending and approved plans and cancels outstanding work while retaining audit history. Reopening a store installation must not restore the revoked workspace pair.
 
-## Write authorization
+## Two-way sync writes
+
+- One path to Shopify. `shopifyRequest` is the only caller, with the store's own credentials (one app per store, `SHOPIFY_APPS`). It refuses before any network call a mutation with no `WRITE_GATES` entry, and each entry names the switches its document needs, some from its variables; a caller can add a gate, never remove one.
+- Four switches, each exactly `true` to count: `SYNC_WRITE_ENABLED` for every write, `INVENTORY_WRITE_ENABLED` for stock and tracking, `AUTOMATIC_SYNC_ENABLED` for anything not started by an owner, `PRODUCT_DELETE_ENABLED` for product deletes, variant removals and the structure rewrite. The dashboard shows them read-only; nothing in the app changes them.
+- Writing mode is re-checked in the fenced transaction before every mutation: the pair ON (or paused by the owner with an owner window open), verified, both shops connected, and the owner who turned it on (`turnedOnBy`) still an active owner. A former owner's sign-in pauses the pair.
+- Owner actions: Start, Watch only, Pause, Resume, Sync now, Turn off, every Needs a look choice, Sync this product and Stop syncing are owner only (`requireOwner`), audited, and workspace scoped: the workspace comes from the signed-in store, and every key, link, variant row, op and conflict id is looked up within it. Staff see the pages read-only. The routes add the form-origin check and the per-user write budget; every state-changing request is proved live with the person's own token.
+- Deletes need, besides the switch, a standing approval per direction, each naming both shop domains; Turn off clears both. A delete waits 10 minutes, keeps a last copy and counts against rolling limits.
+- The stops replace per-change approval: a kind that is abnormally large stops for the owner, who decides once (Let these through, Undo, Restore, Ignore, or leave it stopped). Every automatic overwrite of a field is logged with both values.
+
+## Write authorization (old exact-plan path)
+
+This path serves only pairs whose automation is OFF; it refuses a pair whose automation is on.
+
 
 All of the following are required:
 
@@ -38,7 +50,9 @@ The string must be exactly lowercase `true`. Default, unset and other values mea
 
 Webhooks and scheduled reconciliation detect changes and prepare proposals. They do not grant new mutation approval. Bulk destructive operations, product deletion/creation, media, options, metafields and collections (structural catalog adapters) are unavailable; the unused `CatalogOperation` table grants nothing. Bidirectional product ownership is expressed through disjoint one-way field policies. Shopify-connected shared inventory allocation and two-way stock mirroring are not available. The Stock pools page is a manual, owner-only planning ledger; changes to an existing pool carry a version check and an idempotent operation key. It never writes Shopify quantities, never imports orders or sales, and does not prevent overselling.
 
-## Bounded automatic consent
+## Bounded automatic consent (unused)
+
+Left unused by the two-way sync: Start revokes standing consents and the grant form is gone. What follows describes the code that remains.
 
 Automatic sync is the one exception to per-plan approval, and it is narrow. It runs only while `AUTOMATIC_SYNC_ENABLED` and `SYNC_WRITE_ENABLED` both equal exactly `true`; otherwise nothing is scheduled and granting is refused. A verified store owner with an active owner membership grants it on `/app/automatic-sync` for one policy that is enabled, active, owner-approved, one-way, product-only (no inventory, price or variant sync) and owns only title, description HTML, vendor, product type, tags, SEO title and SEO description. Every product mapping must be verified. The grant must be backed by a fresh exact plan with 1 to 100 changes, no held items and only owned fields, which is rebuilt and compared before the consent is stored. The owner sets whole-number bounds: duration and interval 5–1,440 minutes, 1–100 runs, 1–1,000 total changes and 1–100 changes per run. One ACTIVE consent per policy.
 
@@ -47,6 +61,8 @@ Each run compares live state and creates an approved exact plan only if it fits 
 Pausing, activating or saving a policy revokes that policy's ACTIVE and HELD consents; mapping changes, disconnect, uninstall and scope change revoke every ACTIVE and HELD consent in the workspace. Each of these lifecycle and configuration revocations writes an `AUTOMATIC_CONSENT_REVOKED` audit event with `details.reason` set to `POLICY_PAUSED`, `POLICY_ACTIVATED`, `STORES_DISCONNECTED`, `APP_UNINSTALLED`, `SCOPES_CHANGED` or `CONFIGURATION_CHANGED`; the actor is the store owner, or `shopify:webhook` for uninstall and scope change. An owner's direct revoke from `/app/automatic-sync` writes the same action with no `details`, so an audit filter on `details.reason` misses it. The same transaction cancels queued automatic jobs, and running ones on pause, activation, disconnect, uninstall, scope change and direct revocation; saving a policy or mapping already requires the policy to be paused. An owner can revoke an ACTIVE or HELD consent at any time, including while the deployment switch is off. Revocation, like pause, cannot recall a mutation Shopify already accepted. Automatic sync has not been exercised against live stores.
 
 ## Concurrency, recovery and known limits
+
+Two-way stock moves each store with `inventoryAdjustQuantities` under an idempotency key stored before the call and a compare-and-swap on the number, so a lost answer is resent with the same key and a concurrent sale is never overwritten. Whether Shopify answers a same-key resend after a success with that success (contract test T1) is unproven; until it passes on a dev store, stock writes must stay off. Product fields have no compare-and-swap: a person's edit in the second or two between SyncPilot's read and write is overwritten without a log entry. Help lists every limit of design section 15.
 
 Durable jobs use leases, fencing and bounded attempts. Target resource locks serialize SyncPilot writers. Exact approvals are single-use; concurrent approval requests create one job. Changed mappings/configuration invalidate plans and queued writes. Workers recheck policy, pair, owner proofs, mapping and lease before resource mutations. Unknown mutation outcomes are held for review rather than replayed blindly. A new comparison is required to repair a failed/uncertain write.
 
