@@ -52,6 +52,42 @@ vi.mock("../../app/services/shopify-client.server", () => ({
           },
         };
       }
+      // The product half of the link (package 3) reads each product's fields and media.
+      if (operation === "SyncPilotProductCore") {
+        const exists = store.products.get(shop)?.has(String(variables.id));
+        return {
+          shop: { myshopifyDomain: shop },
+          product: exists
+            ? {
+                id: variables.id,
+                title: "Hat",
+                handle: "hat",
+                status: "ACTIVE",
+                descriptionHtml: "",
+                vendor: "",
+                productType: "",
+                tags: [],
+                updatedAt: "2026-11-01T00:00:00Z",
+                seo: { title: null, description: null },
+                category: null,
+              }
+            : null,
+        };
+      }
+      if (operation === "SyncPilotProductMedia") {
+        const exists = store.products.get(shop)?.has(String(variables.id));
+        return {
+          product: exists
+            ? {
+                id: variables.id,
+                media: {
+                  nodes: [],
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              }
+            : null,
+        };
+      }
       if (operation === "SyncPilotStockRead") {
         const levels = store.levels.get(`${shop}|${variables.locationId}`);
         return {
@@ -186,17 +222,23 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
       expect(known(b.variants[1].item)).toBeNull();
       // Each product was read in its own store, and stock only in the losing store.
       for (const call of store.calls)
-        if (call.operation === "SyncPilotProductVariants")
+        if (
+          [
+            "SyncPilotProductVariants",
+            "SyncPilotProductCore",
+            "SyncPilotProductMedia",
+          ].includes(call.operation)
+        )
           expect(call.shop).toBe(call.variables.id === a.id ? f.a : f.b);
         else
           expect(call).toMatchObject({
             shop: f.b,
             variables: { locationId: location.targetLocationGid },
           });
-      // The product half is package 3's.
+      // The product half (package 3): one LinkSide per side.
       expect(
         await prisma.linkSide.count({ where: { productMappingId: link.id } }),
-      ).toBe(0);
+      ).toBe(2);
     });
 
     it("refuses a product already in a live link, and reuses a stopped row with new keys", async () => {

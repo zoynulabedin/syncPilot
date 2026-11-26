@@ -28,6 +28,7 @@ import {
   runStockOnce,
 } from "../app/services/stock-lane.server";
 import { purgeSyncRows } from "../app/services/sync-purge.server";
+import { runProductSchedulerOnce } from "../app/services/product-scheduler.server";
 import { writeGates } from "../app/domain/write-gates";
 import {
   type ShopifyApps,
@@ -165,6 +166,8 @@ try {
     while (!stopping) {
       try {
         const { sleepMs } = await runStockOnce(workerId);
+        // The scheduler (package 3): due dirty rows become passes, sweeps on cadence.
+        await runProductSchedulerOnce();
         if (sleepMs) await pause(sleepMs);
       } catch {
         dependencyUnavailable();
