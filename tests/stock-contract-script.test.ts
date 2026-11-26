@@ -114,12 +114,22 @@ describe("scripts/devstore-contract.ts", () => {
             variant.inventoryItem.tracked;
           return { productVariantsBulkUpdate: { userErrors: [] } };
         }
-        if (document.includes("mutation SyncPilotProductDelete"))
+        if (document.includes("mutation SyncPilotProductDelete")) {
+          deleted = true;
           return {
             productDelete: {
               deletedProductId:
                 variables.input && (variables.input as { id: string }).id,
             },
+          };
+        }
+        // T14 (package 7): the test product's media, and nodes after its delete.
+        if (document.includes("query SyncPilotProductMedia"))
+          return { product: { media: { nodes: [] } } };
+        if (document.includes("query SyncPilotProductExists"))
+          return {
+            shop: { myshopifyDomain: shop },
+            nodes: [deleted ? null : { id: "x" }],
           };
         // T8 and T13 on the test product's fields: a store that keeps what it is sent.
         if (document.includes("query SyncPilotProductCore"))
@@ -140,6 +150,7 @@ describe("scripts/devstore-contract.ts", () => {
       },
     );
     let tick = 0;
+    let deleted = false;
     const fields = {
       id: "gid://shopify/Product/1",
       tags: [] as string[],
@@ -161,13 +172,21 @@ describe("scripts/devstore-contract.ts", () => {
       "T13",
       "T16",
       "T18",
+      // Package 7's T14 runs last, as the test product's delete.
+      "T14",
     ]);
     const byCase = Object.fromEntries(report.results.map((r) => [r.case, r]));
     expect(byCase.T1.status).toBe("PASS");
     for (const name of ["T3", "T11", "T18"])
       expect(byCase[name].status).toBe("SKIPPED");
-    for (const name of ["T2", "T4", "T5", "T8", "T12", "T13", "T16"])
+    for (const name of ["T2", "T4", "T5", "T8", "T12", "T13", "T14", "T16"])
       expect(byCase[name].status).toBe("RECORDED");
+    expect(byCase.T14.details).toMatchObject({
+      deleted: true,
+      gone: true,
+      openOrder: false,
+      images: [],
+    });
     expect(report.productDeleted).toBe(true);
     // Every write it sent was an owner's, never one that needs Automatic.
     for (const call of request.mock.calls)

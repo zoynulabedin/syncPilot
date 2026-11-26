@@ -17,6 +17,7 @@ import { productSides, shopOfSide, type Side } from "../domain/sides";
 import { SyncError } from "../domain/sync";
 import { writeGates } from "../domain/write-gates";
 import { databaseNow } from "./database-clock.server";
+import { rearmDeletes } from "./delete-flow.server";
 import { markDirty } from "./intake.server";
 import { activeLinks, holdSide } from "./product-guard.server";
 import "./product-pass.server";
@@ -359,6 +360,8 @@ export async function runProductSchedulerOnce(limit = 500) {
   if (Date.now() - lastRearm >= MINUTE) {
     lastRearm = Date.now();
     rearmed = await rearmDirtyRows(now);
+    // Package 7: waiting and deleting links whose delete job is gone get it back.
+    rearmed += await rearmDeletes(now);
   }
   return { passes, sweeps, rearmed };
 }

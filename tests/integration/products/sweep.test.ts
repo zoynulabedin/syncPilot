@@ -50,7 +50,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product sweeps", () => {
     ).toBeGreaterThanOrEqual(4);
   });
 
-  it("the full sweep marks a link whose product the store no longer lists, and the pass holds the delete; an unknown product waits", async () => {
+  it("the full sweep marks a link whose product the store no longer lists, and the pass starts the delete flow; an unknown product waits", async () => {
     const f = await productPair({ sweeps: true });
     const kept = await twins(f);
     const lost = await twins(f);
@@ -58,7 +58,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product sweeps", () => {
     const stranger = fake.product(f.a, { title: "Not linked" });
     await settle(clock);
     expect(await reload(lost.link.id)).toMatchObject({
-      state: "DELETE_HELD",
+      state: "DELETE_WAIT",
       deletedSide: "B",
     });
     expect((await reload(kept.link.id)).state).toBe("ACTIVE");

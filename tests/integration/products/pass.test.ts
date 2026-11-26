@@ -244,14 +244,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product passes", () => {
     ).toMatchObject({ status: "RESOLVED", resolution: "AUTO" });
   });
 
-  it("a gone product goes to DELETE_HELD, proven by nodes, and no delete is sent", async () => {
+  it("a gone product enters the delete flow, proven by nodes, and no delete is sent", async () => {
     const f = await productPair();
     const { a, b, link } = await twins(f);
     fake.stores.get(f.b)!.delete(b.id);
     await delivery(f.b, "PRODUCTS_DELETE", { resourceId: b.id });
     await settle(clock);
+    // Package 7: it waits out the grace; with deletes off it then holds (tests/integration/deletes).
     expect(await reload(link.id)).toMatchObject({
-      state: "DELETE_HELD",
+      state: "DELETE_WAIT",
       deletedSide: "B",
       deleteGatesOpenAtSeen: false,
     });

@@ -1,7 +1,9 @@
 /**
  * Contract tests on a development store (WPAS-v2 section 14, stage 4), the stock cases
  * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18;
- * and package 3's product field cases T8 and T13. Later packages add their cases here.
+ * package 3's product field cases T8 and T13; and package 7's T14 with the delete parts
+ * of T2 and T9, which run last as the test product's delete. Later packages add their
+ * cases here.
  *
  * It refuses unless `shop.plan.partnerDevelopment` is true on the named shop, and uses
  * only the one product it creates. Writes go through shopifyRequest with the run's own
@@ -31,6 +33,7 @@ import {
   caseT8,
   type Request as ProductRequest,
 } from "./lib/contract-products";
+import { caseT14, type DeleteRequest } from "./lib/contract-deletes";
 
 // Appendix A, verbatim: the preflight read, the create, the variant update, the delete.
 export const PREFLIGHT_QUERY = `#graphql
@@ -126,6 +129,8 @@ export const STOCK_CASES = [
   "T11",
   "T12",
   "T13",
+  // Package 7: T14 runs last, as the test product's delete (runContract's finally).
+  "T14",
   "T16",
   "T18",
 ] as const;
@@ -258,6 +263,7 @@ export async function runContract(
       await tools.setTo(variant.inventoryItem.id, 10);
     }
     for (const name of cases) {
+      if (name === "T14") continue;
       log(`Running ${name}.`);
       const result = await runCase(name, {
         shop,
@@ -278,7 +284,42 @@ export async function runContract(
       }
     }
   } finally {
-    if (switches.DELETE) {
+    // Package 7: T14 and the delete parts of T2 and T9 are this delete.
+    const t14 =
+      cases.includes("T14") &&
+      results.every((r) => r.case !== "T1" || r.status === "PASS");
+    if (t14 && !switches.DELETE)
+      results.push({
+        case: "T14",
+        status: "SKIPPED",
+        details: { reason: "Set PRODUCT_DELETE_ENABLED=true for this run only." },
+      });
+    if (switches.DELETE && t14) {
+      log("Running T14.");
+      const details = await caseT14({
+        request: (<T>(document: string, variables: Record<string, unknown>) =>
+          request(shop, document, variables, {
+            trigger: "owner",
+            kind: "delete",
+          }) as Promise<T>) as DeleteRequest,
+        productId: product.id,
+        items: product.variants.map((v) => v.inventoryItem.id),
+        deliveries: (since, ids) => deps.deliveries(shop, since, ids),
+        ask: deps.ask,
+        fetchStatus: async (url) => {
+          try {
+            return (await fetch(url, { method: "HEAD" })).status;
+          } catch {
+            return null;
+          }
+        },
+        wait: deps.wait,
+        now: deps.now,
+      });
+      results.push({ case: "T14", status: "RECORDED", details });
+      report.productDeleted = details.deleted;
+      log(`T14: RECORDED`);
+    } else if (switches.DELETE) {
       const data = (await request(
         shop,
         PRODUCT_DELETE_MUTATION,
@@ -493,6 +534,9 @@ async function runCase(name: Case, ctx: CaseContext): Promise<Result> {
       trigger: "owner",
     }) as Promise<T>) as ProductRequest;
   switch (name) {
+    case "T14":
+      // Runs last, as the test product's delete (runContract's finally).
+      return { case: name, status: "SKIPPED", details: {} };
     case "T8": {
       // Product field round trips; a pass's SEO input must keep the untouched sub-field.
       const trips = await caseT8(products, ctx.product.id);

@@ -132,3 +132,38 @@ export const TAGS_REMOVE_MUTATION = `#graphql
     }
   }
 `;
+
+// ---- Deletes (package 7), verbatim from Appendix A ----
+
+/** The twin's stock at every location, for the last copy (5.5 stage 3), a page at a time. */
+export const ITEM_LEVELS_QUERY = `#graphql
+  query SyncPilotItemLevels($id: ID!, $after: String) {
+    inventoryItem(id: $id) {
+      id
+      sku
+      tracked
+      trackedEditable { locked reason }
+      inventoryLevels(first: 50, after: $after, includeInactive: true) {
+        nodes {
+          id
+          isActive
+          updatedAt
+          location { id isActive }
+          quantities(names: ["available", "on_hand", "committed"]) { name quantity updatedAt }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+`;
+
+/** The delete (5.5 stage 5). WRITE_GATES gives it SYNC and the delete switch. */
+export const PRODUCT_DELETE_MUTATION = `#graphql
+  mutation SyncPilotProductDelete($input: ProductDeleteInput!, $synchronous: Boolean) {
+    productDelete(input: $input, synchronous: $synchronous) {
+      deletedProductId
+      productDeleteOperation { id status deletedProductId userErrors { field message } }
+      userErrors { field message }
+    }
+  }
+`;
