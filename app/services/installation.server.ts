@@ -5,6 +5,7 @@ import { databaseNow } from "./database-clock.server";
 import { rejectWebhook } from "./webhook-verification.server";
 import { WRITE_OPERATION_NAMES } from "../domain/job-operations";
 import { cancelJobs } from "./job-cleanup.server";
+import { endOwnerPairs, pauseWorkspacePairs } from "./pair-controls.server";
 
 type Tx = Prisma.TransactionClient;
 const WEBHOOK_ACTOR = "shopify:webhook";
@@ -96,6 +97,12 @@ async function pauseWriteAuthority(
     reason,
     lastError,
   );
+  // The two-way pair pauses too, and keeps its rows and numbers (WPAS-v2 section 4.7).
+  await pauseWorkspacePairs(
+    tx,
+    workspaceId,
+    reason === "SCOPES_CHANGED" ? "SCOPE" : "UNINSTALL",
+  );
 }
 
 /** One row per event: a repeated delivery of it adds nothing to the trail. */
@@ -177,6 +184,8 @@ export async function endFormerOwnerAuthority(shop: string, userId: string) {
       select: { id: true, workspaceId: true },
     });
     for (const { id, workspaceId } of ended) {
+      // A pair this person turned on pauses, and their delete approvals end (4.7).
+      const pausedPairs = await endOwnerPairs(tx, workspaceId, `${shop}:${userId}`);
       const revoked = await revokeStandingConsents(
         tx,
         { workspaceId, approvedBy: `${shop}:${userId}` },
@@ -206,7 +215,7 @@ export async function endFormerOwnerAuthority(shop: string, userId: string) {
           action: "OWNER_ROLE_ENDED",
           resourceType: "WorkspaceMember",
           resourceId: id,
-          details: { userId },
+          details: { userId, pausedPairs },
         },
       });
     }
@@ -305,6 +314,7 @@ export async function revokeInstallation(
       data: { state: "REVOKED", challengeHash: null },
     });
     if (workspaceId) {
+      await pauseWorkspacePairs(tx, workspaceId, "UNINSTALL");
       await tx.syncPolicy.updateMany({
         where: { workspaceId },
         data: { enabled: false, status: "PAUSED" },

@@ -56,6 +56,7 @@ import {
 } from "./catalog.server";
 import { shopifyRequest } from "./shopify-client.server";
 import { logger } from "./logger.server";
+import { oldPathRefused } from "./pair-controls.server";
 import {
   assertJobConsent,
   processAutomaticPreview,
@@ -879,8 +880,18 @@ async function executeGroup(
   );
 }
 
+/** The old path refuses a pair whose two-way automation is not OFF (WPAS-v2 section 6). */
+async function refuseTwoWayPair(workspaceId: string) {
+  if (await oldPathRefused(prisma, workspaceId))
+    throw new SyncError(
+      "AUTOMATION_ON",
+      "Automatic two-way sync is set up for this pair; a one-way plan would undo a sale.",
+    );
+}
+
 async function applyPreview(job: SyncJob, workerId: string) {
   await assertJobConsent(job);
+  await refuseTwoWayPair(job.workspaceId);
   const previewId = job.previewId ?? payloadObject(job.payload).previewId;
   if (typeof previewId !== "string")
     throw new SyncError(
@@ -926,8 +937,10 @@ async function applyPreview(job: SyncJob, workerId: string) {
       "STALE_PREVIEW",
       "The exact proposed changes no longer match live Shopify state.",
     );
-  for (const [key, batch] of groups(changes))
+  for (const [key, batch] of groups(changes)) {
+    await refuseTwoWayPair(job.workspaceId);
     await executeGroup(policy, batch, job, key, workerId);
+  }
   await prisma.syncPreview.update({
     where: { id: preview.id },
     data: { status: "APPLIED" },
@@ -1102,7 +1115,8 @@ const OLD_PLAN_SQL = Prisma.join([...OLD_PLAN_OPERATIONS]);
  * before; the new operations are not held behind them. The old plan path runs only on
  * a pair whose automation is OFF or absent, and every run-mode gated job only in run
  * mode for its trigger (section 9, jobMode in app/domain/run-mode.ts), so a job outside
- * it stays PENDING and spends no attempt.
+ * it stays PENDING and spends no attempt. Such a job also waits while either of its
+ * stores is in the stock lane's backoff: work touching an unreachable store waits.
  */
 async function claimJob(workerId: string) {
   const switches = writeGates();
@@ -1144,6 +1158,11 @@ async function claimJob(workerId: string) {
               )
             )
           )
+          AND NOT (
+            (j."linkId" IS NOT NULL OR j.operation IN (${NEW_WRITES_SQL}) OR j.operation = 'CATALOG_SWEEP')
+            AND EXISTS (SELECT 1 FROM "ShopStockHealth" h
+              WHERE h."shopDomain" IN (j."sourceShop", j."targetShop")
+                AND h."nextTryAt" > (clock_timestamp() AT TIME ZONE 'UTC')::timestamp(3)))
         ORDER BY j.lane, j."availableAt", j."createdAt"
         FOR UPDATE OF j SKIP LOCKED LIMIT 1`;
       const row = rows[0];

@@ -139,16 +139,31 @@ try {
   }
   // Read before either loop writes this worker's heartbeat: after a gap of over five
   // minutes signals may have been missed, so recovery signals every side once.
-  let recovered = stopping;
-  while (!recovered && !stopping) {
+  let gapRead = stopping;
+  let recoveryDue = false;
+  while (!gapRead && !stopping) {
     try {
-      if (await heartbeatGapBefore(workerId)) await recoverAllPairs();
-      recovered = true;
+      recoveryDue = await heartbeatGapBefore(workerId);
+      gapRead = true;
     } catch {
       dependencyUnavailable();
       await pause(5000);
     }
   }
+  // Recovery itself never holds the loops back: one that fails is logged and tried
+  // again from the stock loop.
+  const recover = async () => {
+    if (!recoveryDue) return;
+    try {
+      await recoverAllPairs();
+      recoveryDue = false;
+    } catch {
+      logger.error(
+        { workerId, code: "STOCK_RECOVERY_FAILED" },
+        "Stock recovery failed; the stock loop will try again",
+      );
+    }
+  };
   // Two loops in one process: jobs, and intake with the stock lane, so a long import
   // cannot block a sale's signal. Both finish before the database is let go.
   const jobs = async () => {
@@ -165,6 +180,7 @@ try {
   const stock = async () => {
     while (!stopping) {
       try {
+        await recover();
         const { sleepMs } = await runStockOnce(workerId);
         // The scheduler (package 3): due dirty rows become passes, sweeps on cadence.
         await runProductSchedulerOnce();

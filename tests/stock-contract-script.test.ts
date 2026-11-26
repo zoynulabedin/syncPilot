@@ -1,0 +1,221 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ContractRefused,
+  runContract,
+  type ContractDeps,
+} from "../scripts/devstore-contract";
+import { FakeShopify } from "./integration/two-store/fake-shopify";
+
+/** The contract script against a fake store: it must refuse before any write. */
+const deps = (
+  plan: { partnerDevelopment: boolean },
+  domain = "dev.myshopify.com",
+) => {
+  const request = vi.fn(async (_shop: string, document: string) => {
+    if (document.includes("query SyncPilotPreflight"))
+      return { shop: { myshopifyDomain: domain, plan } };
+    throw new Error(`unexpected ${document.slice(0, 60)}`);
+  });
+  const value: ContractDeps = {
+    request,
+    deliveries: async () => [],
+    ask: null,
+    wait: async () => undefined,
+    now: () => new Date("2026-11-26T10:00:00Z"),
+    log: () => undefined,
+  };
+  return { value, request };
+};
+
+describe("scripts/devstore-contract.ts", () => {
+  const before = { ...process.env };
+  afterEach(() => {
+    process.env = { ...before };
+  });
+
+  it("refuses a shop that is not a partner development store, with only the preflight read sent", async () => {
+    process.env.SYNC_WRITE_ENABLED = "true";
+    process.env.INVENTORY_WRITE_ENABLED = "true";
+    const { value, request } = deps({ partnerDevelopment: false });
+    await expect(
+      runContract({ shop: "dev.myshopify.com" }, value),
+    ).rejects.toBeInstanceOf(ContractRefused);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(String(request.mock.calls[0][1])).toContain(
+      "plan { partnerDevelopment",
+    );
+  });
+
+  it("refuses when another store answers for the name", async () => {
+    process.env.SYNC_WRITE_ENABLED = "true";
+    process.env.INVENTORY_WRITE_ENABLED = "true";
+    const { value, request } = deps(
+      { partnerDevelopment: true },
+      "other.myshopify.com",
+    );
+    await expect(
+      runContract({ shop: "dev.myshopify.com" }, value),
+    ).rejects.toThrow("not dev.myshopify.com");
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs the automated stock cases on a fake development store and skips the ones that need a person", async () => {
+    process.env.SYNC_WRITE_ENABLED = "true";
+    process.env.INVENTORY_WRITE_ENABLED = "true";
+    process.env.AUTOMATIC_SYNC_ENABLED = "false";
+    process.env.PRODUCT_DELETE_ENABLED = "true";
+    const store = new FakeShopify();
+    const shop = "dev.myshopify.com",
+      location = "gid://shopify/Location/7";
+    store.store(shop).locations.set(location, { active: true });
+    let product = 0;
+    const request = vi.fn(
+      async (
+        s: string,
+        document: string,
+        variables: Record<string, unknown> = {},
+        options = {},
+      ) => {
+        if (document.includes("query SyncPilotPreflight"))
+          return {
+            shop: { myshopifyDomain: shop, plan: { partnerDevelopment: true } },
+          };
+        if (document.includes("query SyncPilotLocations"))
+          return { locations: { nodes: [{ id: location, isActive: true }] } };
+        if (document.includes("mutation SyncPilotProductSet")) {
+          const id = `gid://shopify/Product/${++product}`;
+          const variants = (["DENY", "CONTINUE"] as const).map(
+            (policy, index) => {
+              const item = `gid://shopify/InventoryItem/${product}${index}`;
+              store.store(shop).items.set(item, { tracked: true, product: id });
+              return {
+                id: `gid://shopify/ProductVariant/${product}${index}`,
+                inventoryPolicy: policy,
+                inventoryItem: { id: item, tracked: true },
+              };
+            },
+          );
+          expect(JSON.stringify(variables)).not.toContain(
+            "inventoryQuantities",
+          );
+          return {
+            productSet: {
+              product: { id, variants: { nodes: variants } },
+              userErrors: [],
+            },
+          };
+        }
+        if (document.includes("mutation SyncPilotVariantsUpdate")) {
+          const [variant] = variables.variants as {
+            inventoryItem: { tracked: boolean };
+          }[];
+          const item = `gid://shopify/InventoryItem/${product}0`;
+          store.store(shop).items.get(item)!.tracked =
+            variant.inventoryItem.tracked;
+          return { productVariantsBulkUpdate: { userErrors: [] } };
+        }
+        if (document.includes("mutation SyncPilotProductDelete"))
+          return {
+            productDelete: {
+              deletedProductId:
+                variables.input && (variables.input as { id: string }).id,
+            },
+          };
+        return store.request(s, document, variables, options);
+      },
+    );
+    const { value } = deps({ partnerDevelopment: true });
+    const report = await runContract({ shop }, { ...value, request });
+    const byCase = Object.fromEntries(report.results.map((r) => [r.case, r]));
+    expect(byCase.T1.status).toBe("PASS");
+    for (const name of ["T3", "T11", "T18"])
+      expect(byCase[name].status).toBe("SKIPPED");
+    for (const name of ["T2", "T4", "T5", "T12", "T16"])
+      expect(byCase[name].status).toBe("RECORDED");
+    expect(report.productDeleted).toBe(true);
+    // Every write it sent was an owner's, never one that needs Automatic.
+    for (const call of request.mock.calls)
+      if (
+        String(call[1]).trimStart().startsWith("mutation") ||
+        String(call[1]).includes("mutation ")
+      )
+        expect((call[3] as { trigger?: string }).trigger).toBe("owner");
+  });
+
+  it("stops after T1 when a same-key resend does not answer the cached success", async () => {
+    process.env.SYNC_WRITE_ENABLED = "true";
+    process.env.INVENTORY_WRITE_ENABLED = "true";
+    process.env.AUTOMATIC_SYNC_ENABLED = "false";
+    const store = new FakeShopify();
+    store.assumptions.replayStale = true;
+    const shop = "dev.myshopify.com",
+      location = "gid://shopify/Location/7";
+    store.store(shop).locations.set(location, { active: true });
+    const request = vi.fn(
+      async (
+        s: string,
+        document: string,
+        variables: Record<string, unknown> = {},
+        options = {},
+      ) => {
+        if (document.includes("query SyncPilotPreflight"))
+          return {
+            shop: { myshopifyDomain: shop, plan: { partnerDevelopment: true } },
+          };
+        if (document.includes("mutation SyncPilotProductSet")) {
+          const variants = (["DENY", "CONTINUE"] as const).map(
+            (policy, index) => {
+              const item = `gid://shopify/InventoryItem/9${index}`;
+              store
+                .store(shop)
+                .items.set(item, { tracked: true, product: null });
+              return {
+                id: `gid://shopify/ProductVariant/9${index}`,
+                inventoryPolicy: policy,
+                inventoryItem: { id: item, tracked: true },
+              };
+            },
+          );
+          return {
+            productSet: {
+              product: {
+                id: "gid://shopify/Product/9",
+                variants: { nodes: variants },
+              },
+              userErrors: [],
+            },
+          };
+        }
+        return store.request(s, document, variables, options);
+      },
+    );
+    const { value } = deps({ partnerDevelopment: true });
+    const report = await runContract(
+      { shop, locationId: location },
+      { ...value, request },
+    );
+    expect(report.results.map((r) => [r.case, r.status])).toEqual([
+      ["T1", "FAIL"],
+    ]);
+    expect(report.productDeleted).toBe(false);
+  });
+
+  it("refuses a development store while the run's write switches are off, or Automatic is on", async () => {
+    const { value, request } = deps({ partnerDevelopment: true });
+    process.env.SYNC_WRITE_ENABLED = "false";
+    await expect(
+      runContract({ shop: "dev.myshopify.com" }, value),
+    ).rejects.toThrow("SYNC_WRITE_ENABLED=true");
+    process.env.SYNC_WRITE_ENABLED = "true";
+    process.env.INVENTORY_WRITE_ENABLED = "true";
+    process.env.AUTOMATIC_SYNC_ENABLED = "true";
+    await expect(
+      runContract({ shop: "dev.myshopify.com" }, value),
+    ).rejects.toThrow("AUTOMATIC_SYNC_ENABLED");
+    expect(
+      request.mock.calls.every((call) =>
+        String(call[1]).includes("SyncPilotPreflight"),
+      ),
+    ).toBe(true);
+  });
+});

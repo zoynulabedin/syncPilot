@@ -126,3 +126,45 @@ export const PRODUCT_VARIANTS_QUERY = `#graphql
   }
 `;
 export const PRODUCT_VARIANTS_PAGE = 50;
+
+// ---- Stock writes (package 2), verbatim from Appendix A ----
+
+/** One change per call, resent byte for byte with the same key (4.2 Write). */
+export const STOCK_APPLY_MUTATION = `#graphql
+  mutation SyncPilotStockApply($input: InventoryAdjustQuantitiesInput!, $idempotencyKey: String!) {
+    inventoryAdjustQuantities(input: $input) @idempotent(key: $idempotencyKey) {
+      inventoryAdjustmentGroup {
+        id
+        createdAt
+        reason
+        referenceDocumentUri
+        changes(quantityNames: ["available"]) { name delta quantityAfterChange }
+      }
+      userErrors { code field message }
+    }
+  }
+`;
+/** At the mapped location only, no quantities; a new key per attempt (4.4 Seed). */
+export const STOCK_ACTIVATE_MUTATION = `#graphql
+  mutation SyncPilotStockActivate($inventoryItemId: ID!, $locationId: ID!, $idempotencyKey: String!) {
+    inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId) @idempotent(key: $idempotencyKey) {
+      inventoryLevel { id isActive updatedAt quantities(names: ["available"]) { name quantity } }
+      userErrors { field message }
+    }
+  }
+`;
+/** The inventory history link a person checks an unresolved write against (4.3). */
+export const STOCK_HISTORY_LINK_QUERY = `#graphql
+  query SyncPilotStockHistoryLink($id: ID!) {
+    inventoryItem(id: $id) { id sku tracked inventoryHistoryUrl duplicateSkuCount }
+  }
+`;
+/** The stock changed sweep (4.6), and later the product changed sweep (5.6). */
+export const CHANGED_PRODUCTS_QUERY = `#graphql
+  query SyncPilotChangedProducts($after: String, $query: String!) {
+    products(first: 100, after: $after, query: $query, sortKey: UPDATED_AT) {
+      nodes { id handle status updatedAt }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+`;
