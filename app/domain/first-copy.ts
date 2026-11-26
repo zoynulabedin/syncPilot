@@ -5,6 +5,12 @@
  * publications and locations the switch-on page proposes, and the scopes it needs.
  */
 import type { Side } from "./sides";
+import {
+  liveVariantOf,
+  sentFieldsOf,
+  type VariantBase,
+  type VariantNode as FullVariantNode,
+} from "./variant-merge";
 
 /** Products over this many variants are excluded until tested (A10, section 8). */
 export const MAX_COPY_VARIANTS = 250;
@@ -193,6 +199,11 @@ export type CopyRecord = {
     barcodes: { value: string; type?: string }[] | null;
     /** The origin's image this variant shows, by GID. */
     mediaId: string | null;
+    /**
+     * The values sent, in package 5's form (5.4 Base): the origin's base, and the copy's
+     * for every field the create's response does not select.
+     */
+    base?: VariantBase;
   }[];
   images: {
     originId: string;
@@ -223,6 +234,12 @@ export type CreateRequest = {
  * and HS code copied once. `sendHandle` false is Copy with a new handle, or a handle a
  * linked product holds.
  */
+/** A variant's sent values and option values, as package 5 keeps a side's base. */
+export function sentBaseOf(variant: VariantNode): VariantBase {
+  const live = liveVariantOf(variant as unknown as FullVariantNode);
+  return { ...sentFieldsOf(live), options: live.options };
+}
+
 export function buildCreate(
   read: OriginRead,
   linkKey: string,
@@ -325,6 +342,7 @@ export function buildCreate(
                   : { value: barcode.value },
               ),
         mediaId: file ? mediaId : null,
+        base: sentBaseOf(variant),
       },
     };
   });

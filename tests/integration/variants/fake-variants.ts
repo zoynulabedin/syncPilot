@@ -85,6 +85,10 @@ export class VariantFake {
   faults = new Map<string, Fault[]>();
   echo = true;
   before?: (call: Call) => void | Promise<void>;
+  /** Asynchronous rewrites: the product each operation names, once polled this many times. */
+  operations = new Map<string, { product: string; polls: number }>();
+  /** How many polls an asynchronous rewrite answers as still running. */
+  operationPolls = 0;
   private echoes: [string, FakeProduct][] = [];
 
   reset() {
@@ -97,6 +101,8 @@ export class VariantFake {
     this.echo = true;
     this.before = undefined;
     this.echoes = [];
+    this.operations.clear();
+    this.operationPolls = 0;
   }
   tick() {
     this.time += 1000;
@@ -469,6 +475,41 @@ export class VariantFake {
       return answer;
     }
     switch (operation) {
+      case "SyncPilotVariantsBySku": {
+        // Package 4's SKU search, fuzzy as Shopify's is: a SKU containing the asked one.
+        const asked = [...String(variables.query).matchAll(/sku:"((?:[^"\\]|\\.)*)"/g)].map((m) =>
+          m[1].replace(/\\(.)/g, "$1").toLowerCase(),
+        );
+        const nodes = [...store.values()].flatMap((product) =>
+          product.variants
+            .filter((v) => v.sku && asked.some((sku) => v.sku!.toLowerCase().includes(sku)))
+            .map((v) => ({
+              id: v.id,
+              sku: v.sku,
+              product: { id: product.id, handle: product.handle },
+              inventoryItem: { id: v.item, tracked: v.tracked },
+            })),
+        );
+        return { productVariants: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } };
+      }
+      case "SyncPilotProductOperation": {
+        // Package 4's poll, as an asynchronous rewrite reads it: no status names assumed.
+        const running = this.operations.get(String(variables.id));
+        if (!running) return { productOperation: null };
+        const done = running.polls++ >= this.operationPolls;
+        const product = done ? store.get(running.product) : undefined;
+        return {
+          productOperation: {
+            __typename: "ProductSetOperation",
+            id: variables.id,
+            status: done ? "COMPLETE" : "ACTIVE",
+            product: product
+              ? { id: product.id, handle: "h", updatedAt: new Date(this.time).toISOString(), descriptionHtml: "" }
+              : null,
+            userErrors: [],
+          },
+        };
+      }
       case "SyncPilotProductCore": {
         const product = store.get(String(variables.id));
         return {
@@ -713,6 +754,18 @@ export class VariantFake {
           if (!kept.includes(variant)) this.stock.store(shop).items.delete(variant.item);
         product.variants = kept;
         this.touched(shop, product);
+        if (variables.synchronous === false) {
+          // Asynchronous: the operation is answered when polled (SyncPilotProductOperation).
+          const id = `gid://shopify/ProductSetOperation/${next()}`;
+          this.operations.set(id, { product: product.id, polls: 0 });
+          return {
+            productSet: {
+              product: null,
+              productSetOperation: { id, status: "CREATED", userErrors: [] },
+              userErrors: [],
+            },
+          };
+        }
         return {
           productSet: {
             product: {

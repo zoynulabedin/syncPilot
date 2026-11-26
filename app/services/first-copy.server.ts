@@ -59,6 +59,14 @@ import {
   PRODUCT_FIELD_NAMES,
   type ProductFields,
 } from "../domain/product-merge";
+import {
+  fieldsRead,
+  liveVariantOf,
+  sameVariantValue,
+  type ProductOption,
+  type VariantBase,
+  type VariantNode as FullVariantNode,
+} from "../domain/variant-merge";
 import { jobMode } from "../domain/run-mode";
 import {
   otherSide,
@@ -89,6 +97,7 @@ import { holdSide, lockAutomation } from "./product-guard.server";
 import { ShopMismatch, productGone } from "./product-reads.server";
 import { shopifyRequest } from "./shopify-client.server";
 import { liveKeysOf, openSeedingKey, retireKeys } from "./stock-lane.server";
+import { structureOf } from "./variant-pass.server";
 import {
   STOPPED,
   jobHandlers,
@@ -947,6 +956,7 @@ type SetProduct = {
   updatedAt?: string | null;
   seo?: { title?: string | null; description?: string | null } | null;
   category?: { id?: string | null } | null;
+  options?: ProductOption[] | null;
   media?: { nodes: { id: string; alt?: string | null; status?: string | null; mediaContentType: string }[] };
   variants?: { nodes: SetVariant[] };
 };
@@ -1304,6 +1314,8 @@ async function runCopy(
 
 type TargetVariant = {
   id: string;
+  /** The node as the response or the read gave it, for package 5's variant bases. */
+  node: FullVariantNode;
   selectedOptions: { name: string; value: string }[];
   inventoryItem: { id: string; tracked: boolean } | null;
   sku?: string | null;
@@ -1350,17 +1362,20 @@ async function commitCopy(
   let variants: TargetVariant[];
   let images: (CopyImage & { status: string | null; alt: string | null; fileSize: number | null })[];
   const differs: { field: string; sent: unknown; stored: unknown }[] = [];
+  let copyOptions: ProductOption[] | undefined;
   const sentFields: ProductFields = {
     ...record.fields,
     handle: typeof sent.input.handle === "string" ? sent.input.handle : null,
   };
   if (input.response) {
     const node = input.response;
+    copyOptions = node.options ?? undefined;
     fields = productFieldsOf(node);
     tags = [...(node.tags ?? [])];
     updatedAt = node.updatedAt ?? null;
     variants = (node.variants?.nodes ?? []).map((variant) => ({
       id: variant.id,
+      node: variant as unknown as FullVariantNode,
       selectedOptions: variant.selectedOptions,
       inventoryItem: variant.inventoryItem
         ? { id: variant.inventoryItem.id, tracked: variant.inventoryItem.tracked }
@@ -1401,6 +1416,7 @@ async function commitCopy(
         intentId: input.intent.id,
       });
     const read = productFieldsOf(live.core);
+    copyOptions = (live.core.options ?? undefined) as ProductOption[] | undefined;
     fields = { ...read };
     for (const field of PRODUCT_FIELD_NAMES) {
       const value = sentFields[field];
@@ -1414,6 +1430,7 @@ async function commitCopy(
     updatedAt = live.core.updatedAt ?? null;
     variants = live.variants.map((variant) => ({
       id: variant.id,
+      node: variant as unknown as FullVariantNode,
       selectedOptions: variant.selectedOptions,
       inventoryItem: variant.inventoryItem
         ? { id: variant.inventoryItem.id, tracked: variant.inventoryItem.tracked }
@@ -1445,14 +1462,34 @@ async function commitCopy(
       const link = await stillCopying(tx, ctx, ["COPYING"]);
       if (!link) return null;
       const now = await databaseNow(tx);
-      // The bases: each side in its own form (5.4 Base).
+      // The bases: each side in its own form (5.4 Base), with the structure each side
+      // shows (package 5), so the first pass after the copy finds nothing to do.
+      const originStructure = input.originRead
+        ? {
+            structure: structureOf(
+              (input.originRead.core.options ?? undefined) as ProductOption[] | undefined,
+              input.originRead.variants.map((v) =>
+                liveVariantOf(v as unknown as FullVariantNode),
+              ),
+            ),
+          }
+        : {};
       const originBase = {
         ...record.fields,
         mediaOrder: record.mediaOrder,
+        ...originStructure,
       };
       const targetBase = {
         ...fields,
         mediaOrder: images.map((image) => image.id),
+        ...(copyOptions
+          ? {
+              structure: structureOf(
+                copyOptions,
+                variants.map((variant) => liveVariantOf(variant.node)),
+              ),
+            }
+          : {}),
       };
       const originUpdated = input.originRead?.core.updatedAt ?? null;
       for (const [side, base, read, write] of [
@@ -1503,7 +1540,9 @@ async function commitCopy(
           },
           now,
         );
-      const opened = await linkCopyVariants(tx, ctx, link, record, variants, now);
+      const opened = await linkCopyVariants(tx, ctx, link, record, variants, now, {
+        adopted: !input.response,
+      });
       const adding = await linkCopyImages(tx, ctx, link, record, images, now);
       await releaseClaims(tx, link.id);
       await saveCopySnapshots(tx, ctx, input.targetGid, fields, tags, updatedAt, variants);
@@ -1574,6 +1613,7 @@ async function linkCopyVariants(
   record: CopyRecord,
   variants: TargetVariant[],
   now: Date,
+  options: { adopted: boolean },
 ) {
   const { pair, from, to } = ctx;
   const pairs = pairByOptions(record.variants, variants);
@@ -1587,27 +1627,42 @@ async function linkCopyVariants(
       [from]: { variant: origin.originId, item: origin.originItem },
       [to]: { variant: copy.id, item: copy.inventoryItem?.id ?? null },
     } as Record<Side, { variant: string; item: string | null }>;
-    const sentSide = {
+    // Variant bases in package 5's form (5.2 g, 5.4 Base). The origin's is the sent
+    // record. The copy's: with a response, its values for the fields it selects and the
+    // sent value for the rest (barcodes); adopted or asynchronous, the read value where
+    // it equals the sent one, otherwise the sent value, logged READ_BACK_DIFFERS, so the
+    // next pass carries it and a person's edit during the copy is never absorbed.
+    const sentSide: VariantBase = origin.base ?? {
       sku: origin.sku,
-      barcodes: origin.barcodes,
+      barcodes: (origin.barcodes ?? []).map((b) => ({ value: b.value, type: b.type ?? null })),
       tracked: origin.tracked,
-      mediaId: origin.mediaId,
     };
-    // Variant bases, for package 5: the response's values where it selects them, the
-    // sent value for the fields it does not (barcodes and the variant image).
-    const copySide: Record<string, unknown> = {
-        sku: copy.sku ?? null,
-        barcodes: origin.barcodes,
-        tracked: copy.inventoryItem?.tracked ?? origin.tracked,
-        mediaId: origin.mediaId,
-        price: copy.price,
-        compareAtPrice: copy.compareAtPrice ?? null,
-        taxable: copy.taxable,
-        inventoryPolicy: copy.inventoryPolicy,
-        requiresShipping: copy.requiresShipping ?? null,
-        weight: copy.weight ?? null,
-    };
-    const bases: Record<Side, Record<string, unknown>> =
+    const copyLive = liveVariantOf(copy.node);
+    const copySide: VariantBase = { ...sentSide, options: copyLive.options };
+    for (const field of fieldsRead(copy.node)) {
+      const read = copyLive.fields[field];
+      if (!options.adopted || !(field in sentSide)) {
+        (copySide as Record<string, unknown>)[field] = read;
+        continue;
+      }
+      const sent = sentSide[field];
+      if (sameVariantValue(field, read, sent)) {
+        (copySide as Record<string, unknown>)[field] = read;
+        continue;
+      }
+      await informationRow(
+        tx,
+        {
+          workspaceId: link.workspaceId,
+          code: "READ_BACK_DIFFERS",
+          resourceId: link.id,
+          jobId: ctx.job.id,
+          details: { side: to, variant: copy.id, field, sent, stored: read },
+        },
+        now,
+      );
+    }
+    const bases: Record<Side, VariantBase> =
       from === "A"
         ? { A: sentSide, B: copySide }
         : { A: copySide, B: sentSide };

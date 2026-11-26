@@ -18,6 +18,8 @@ import {
   readHolds,
   type GuardKind,
 } from "../domain/guard-limits";
+import { ASYNC_VARIANTS, skusOf } from "../domain/first-copy";
+import { PRODUCT_OPERATION_QUERY } from "../domain/first-copy-operations";
 import { DomainError } from "../domain/guards";
 import { jobKeys, LANES, type JobTrigger } from "../domain/job-operations";
 import {
@@ -170,6 +172,34 @@ const STRUCTURE_CODES = new Set([
 ]);
 /** Shopify's limit on variants in one bulk array (section 8). */
 const BULK_LIMIT = 250;
+/** A rewrite polls its operation again this soon when it is still running (5.2 f). */
+const REWRITE_POLL_MS = 5_000;
+
+type RewritePoll =
+  | { kind: "waiting" }
+  | { kind: "refused"; errors: { code?: string | null; message: string }[] }
+  | { kind: "product"; id: string; updatedAt: string | null };
+/**
+ * An asynchronous rewrite's operation (package 4's SyncPilotProductOperation), read
+ * without assuming status names: done when it names a product or user errors.
+ */
+async function pollRewrite(shop: string, operationId: string): Promise<RewritePoll> {
+  const body = await shopifyRequest<{
+    productOperation: {
+      product?: { id: string; updatedAt?: string | null } | null;
+      userErrors?: { code?: string | null; message: string }[] | null;
+    } | null;
+  }>(shop, PRODUCT_OPERATION_QUERY, { id: operationId });
+  const operation = body.productOperation;
+  if (operation?.userErrors?.length) return { kind: "refused", errors: operation.userErrors };
+  if (operation?.product?.id)
+    return {
+      kind: "product",
+      id: operation.product.id,
+      updatedAt: operation.product.updatedAt ?? null,
+    };
+  return { kind: "waiting" };
+}
 
 /** Test-only crash points between the effects of a variant mutation. */
 export const variantHooks: {
@@ -270,7 +300,27 @@ type IntentSent = {
   create?: { from: Side; options: string; fields: VariantFields }[];
   delete?: { rowId: string; variantId: string }[];
   rewrite?: { use: Side };
+  /** The SKUs a create or a rewrite's new variants claimed until the intent closes. */
+  skus?: string[];
 };
+/**
+ * The SKUs a create sends: claimed while the create is in flight, as package 4's copy
+ * claims its SKUs (5.1), so the SKU guard sees a variant that is about to exist.
+ */
+function createdSkus(work: Work) {
+  const variants =
+    work.kind === "create"
+      ? work.items.map((item) => item.variant)
+      : work.kind === "rewrite"
+        ? work.added
+        : [];
+  return skusOf(variants.map((variant) => ({ sku: variant.fields.sku })));
+}
+async function releaseCreateClaims(tx: Tx, linkId: string, skus: string[]) {
+  if (skus.length)
+    await tx.skuClaim.deleteMany({ where: { productMappingId: linkId, sku: { in: skus } } });
+}
+
 type IntentPrevious = {
   update?: Record<
     string,
@@ -303,6 +353,75 @@ export class VariantSession {
   private get observing() {
     return this.ctx.automation.status === "OBSERVING";
   }
+  /**
+   * The owner's choice on a DELETE_HELD variant row (5.4 Variants step 4, package 7's
+   * Delete now and Keep it), carried by the PRODUCT_PASS the action queued.
+   */
+  private heldChoice(): { rowId: string; action: "DELETE_NOW" | "KEEP_IT" } | null {
+    const raw = objectOf(this.ctx.job.payload as Prisma.JsonValue);
+    const choice = objectOf((raw?.variantChoice ?? null) as Prisma.JsonValue);
+    const action = choice?.action;
+    return typeof choice?.rowId === "string" && (action === "DELETE_NOW" || action === "KEEP_IT")
+      ? { rowId: choice.rowId, action }
+      : null;
+  }
+  /** The held row the owner chose, its removed side, and the variant that stayed. */
+  private heldRow(action: "DELETE_NOW" | "KEEP_IT") {
+    const choice = this.heldChoice();
+    if (choice?.action !== action) return null;
+    const row = this.rows!.find((r) => r.id === choice.rowId && r.state === "DELETE_HELD");
+    const removed = row?.lastCopy?.removedSide;
+    if (!row || (removed !== "A" && removed !== "B")) return null;
+    const stayed = otherSide(removed);
+    const survivor = this.live[stayed]!.find((v) => v.id === row.gid[stayed]);
+    // Re-created meanwhile, or gone from both stores: steps 1 and 5 decide instead.
+    if (!survivor || this.live[removed]!.some((v) => v.id === row.gid[removed])) return null;
+    return { row, removed, stayed, survivor };
+  }
+
+  /**
+   * Keep it on a held variant row: the variant is created again in the store that removed
+   * it, from the one that stayed, with the create step (package 4's claims included), and
+   * the held row is rebound to it, ACTIVE, with keys seeding from the side that stayed.
+   */
+  private async keepHeld(): Promise<Outcome> {
+    const held = this.heldRow("KEEP_IT");
+    if (!held) return "ok";
+    if (this.holdOpen) {
+      this.wait();
+      return "ok";
+    }
+    const result = await this.create([{ from: held.stayed, variant: held.survivor }]);
+    // The row now lives on as the created one; the held entry leaves the pass's list.
+    if (result === "ok") this.rows = this.rows!.filter((r) => r !== held.row);
+    return result;
+  }
+
+  /**
+   * Delete now on a held variant row: the removal step for that row, which re-checks
+   * both delete gates and counts in the guard again; the row is REMOVED, its keys retired.
+   */
+  private async deleteHeldNow(): Promise<Outcome> {
+    const held = this.heldRow("DELETE_NOW");
+    if (!held) return "ok";
+    const { row, stayed, survivor } = held;
+    // The store must keep one variant (CANNOT_DELETE_LAST_VARIANT).
+    if (this.live[stayed]!.length <= 1) {
+      this.blocked.push("LAST_VARIANT");
+      return "ok";
+    }
+    return this.mutate(stayed, {
+      kind: "delete",
+      items: [
+        {
+          rowId: row.id,
+          variantId: survivor.id,
+          edited: variantDiffers(survivor, row.base[stayed], comparedFields({ [stayed]: survivor })),
+        },
+      ],
+    });
+  }
+
   private structureChoice(): Side | null {
     const raw = objectOf(this.ctx.job.payload as Prisma.JsonValue);
     const structure = objectOf((raw?.structure ?? null) as Prisma.JsonValue);
@@ -361,7 +480,7 @@ export class VariantSession {
    */
   async differs(sides: readonly Side[]) {
     await this.load();
-    if (this.intents.length || this.structureChoice()) return true;
+    if (this.intents.length || this.structureChoice() || this.heldChoice()) return true;
     await this.read(sides);
     for (const side of sides) {
       const live = this.live[side]!;
@@ -394,7 +513,10 @@ export class VariantSession {
   async before(): Promise<Outcome> {
     await this.load();
     await this.read(SIDES);
-    await this.resolveIntents();
+    if ((await this.resolveIntents()) === "waiting") {
+      await passInternals.reschedule(this.ctx as never, REWRITE_POLL_MS, "REWRITE_RUNNING");
+      return STOPPED;
+    }
     const choice = this.structureChoice();
     this.holdOpen = !!(await this.openHold());
     if (choice && this.holdOpen) {
@@ -427,6 +549,8 @@ export class VariantSession {
         if (result !== "ok") return result;
       }
     }
+    const kept = await this.keepHeld();
+    if (kept !== "ok") return kept;
     const result = await this.updateFields();
     if (result !== "ok") return result;
     await this.openTrackedKeys();
@@ -444,6 +568,8 @@ export class VariantSession {
         if (result !== "ok") return result;
       }
     }
+    const deleted = await this.deleteHeldNow();
+    if (deleted !== "ok") return deleted;
     if (plan.gone.length) await this.goneRows(plan.gone);
     await this.compare();
     return "ok";
@@ -1256,9 +1382,22 @@ export class VariantSession {
    * landed when the store now has a variant with its option values, which the variant
    * step then pairs; a removal landed when the variant is gone. The intent then closes.
    */
-  private async resolveIntents() {
+  private async resolveIntents(): Promise<"waiting" | void> {
     if (!this.intents.length) return;
+    for (const intent of this.intents) {
+      if ((intent.sent as IntentSent | null)?.kind !== "rewrite" || !intent.operationId)
+        continue;
+      const polled = await pollRewrite(shopOfSide(this.ctx.pair, intent.side as Side), intent.operationId);
+      if (polled.kind === "waiting") return "waiting";
+      // Done: the variants it wrote are read again.
+      delete this.live[intent.side as Side];
+      await this.read([intent.side as Side]);
+    }
     const closes: { id: string; status: string }[] = [];
+    // The SKUs a create claimed whose answer was lost: released as its intent closes.
+    const claimed: string[] = [];
+    // A rewrite that landed after all: its hold closes, so it is never sent again.
+    let rewritten: Side | null = null;
     for (const intent of this.intents) {
       const side = intent.side as Side;
       const sent = (intent.sent ?? {}) as IntentSent;
@@ -1313,6 +1452,8 @@ export class VariantSession {
         ).same;
       }
       closes.push({ id: intent.id, status: landed ? "APPLIED" : "NOT_APPLIED" });
+      if (sent.kind === "rewrite" && landed) rewritten = sent.rewrite?.use ?? null;
+      claimed.push(...(sent.skus ?? []));
     }
     await this.fenced(async (tx, now) => {
       for (const row of this.rows!) await this.saveBases(tx, row);
@@ -1320,6 +1461,21 @@ export class VariantSession {
         await tx.writeIntent.updateMany({
           where: { id: close.id, status: "PENDING" },
           data: { status: close.status, resolvedAt: now },
+        });
+      await releaseCreateClaims(tx, this.ctx.link.id, claimed);
+      if (rewritten)
+        await tx.syncConflict.updateMany({
+          where: {
+            workspaceId: this.ctx.link.workspaceId,
+            code: "STRUCTURE_HOLD",
+            status: "OPEN",
+            resourceId: this.ctx.link.id,
+          },
+          data: {
+            status: "RESOLVED",
+            resolvedAt: now,
+            resolution: rewritten === "A" ? "USE_A" : "USE_B",
+          },
         });
       await this.markOverwrites(tx);
     });
@@ -1554,6 +1710,25 @@ export class VariantSession {
         },
       });
       await this.logOverwrites(tx, to, intent.id, kept, now);
+      for (const sku of createdSkus(kept))
+        await tx.skuClaim.upsert({
+          where: {
+            workspaceId_sku_productMappingId: {
+              workspaceId: ctx.link.workspaceId,
+              sku,
+              productMappingId: ctx.link.id,
+            },
+          },
+          create: {
+            workspaceId: ctx.link.workspaceId,
+            sku,
+            productMappingId: ctx.link.id,
+            originShop: shopOfSide(ctx.pair, kept.kind === "rewrite" ? kept.use : from),
+          },
+          update: {
+            originShop: shopOfSide(ctx.pair, kept.kind === "rewrite" ? kept.use : from),
+          },
+        });
       return { go: true, intent, work: kept } as const;
     });
   }
@@ -1646,6 +1821,7 @@ export class VariantSession {
             options: optionKey(variant.options),
             fields: sentFieldsOf(variant),
           })),
+          skus: createdSkus(work),
         },
         previous: {},
       };
@@ -1657,7 +1833,10 @@ export class VariantSession {
         },
         previous: {},
       };
-    return { sent: { kind: "rewrite", rewrite: { use: work.use } }, previous: {} };
+    return {
+      sent: { kind: "rewrite", rewrite: { use: work.use }, skus: createdSkus(work) },
+      previous: {},
+    };
   }
 
   /** AUTO_OVERWRITE rows, RESOLVED at insert, before the call, so a lost response keeps them. */
@@ -1816,6 +1995,9 @@ export class VariantSession {
         );
         answer = body.productVariantsBulkDelete;
       } else {
+        // Above 100 variants the rewrite is asynchronous, as a create is (5.2 f, T15):
+        // its operation is polled with package 4's SyncPilotProductOperation.
+        const large = this.live[one.work.use]!.length > ASYNC_VARIANTS;
         const body = await shopifyRequest<{
           productSet: Answer & {
             product?: {
@@ -1823,6 +2005,7 @@ export class VariantSession {
               updatedAt?: string | null;
               variants?: { nodes: VariantNode[] };
             } | null;
+            productSetOperation?: { id: string; status?: string | null } | null;
           };
         }>(
           shop,
@@ -1830,7 +2013,7 @@ export class VariantSession {
           {
             input: one.work.input,
             identifier: { id: ctx.gids[to] },
-            synchronous: true,
+            synchronous: !large,
             variantsFirst: Math.min(
               BULK_LIMIT,
               Math.max(1, this.live[one.work.use]!.length + 5),
@@ -1844,6 +2027,32 @@ export class VariantSession {
           productVariants: productSet.product?.variants?.nodes ?? null,
           userErrors: productSet.userErrors,
         };
+        const operation = productSet.productSetOperation;
+        if (!productSet.product && operation?.id && !productSet.userErrors?.length) {
+          await prisma.writeIntent.update({
+            where: { id: one.intent.id },
+            data: { operationId: operation.id },
+          });
+          const polled = await pollRewrite(shop, operation.id);
+          if (polled.kind === "waiting") {
+            // Still running: the intent stays PENDING with its operation, and the pass
+            // polls it again (resolveIntents) before anything else.
+            await passInternals.reschedule(ctx as never, REWRITE_POLL_MS, "REWRITE_RUNNING");
+            return STOPPED;
+          }
+          answer =
+            polled.kind === "refused"
+              ? { product: null, productVariants: null, userErrors: polled.errors }
+              : {
+                  product: { id: polled.id, updatedAt: polled.updatedAt },
+                  // The operation names the product only: the variants are read now.
+                  productVariants:
+                    ((await readProductVariants(shop, ctx.gids[to])) as unknown as
+                      | VariantNode[]
+                      | null) ?? [],
+                  userErrors: [],
+                };
+        }
       }
     } catch (error) {
       // The outcome is unknown: the intent stays PENDING, the job retries, never HELD.
@@ -1980,6 +2189,8 @@ export class VariantSession {
         where: { id: intent.id },
         data: { status: "APPLIED", resolvedAt: now },
       });
+      // The created variants have rows now: their claims go (5.1, as a copy's do).
+      await releaseCreateClaims(tx, ctx.link.id, createdSkus(work));
       const landed = await tx.syncConflict.findMany({
         where: {
           workspaceId: ctx.link.workspaceId,
@@ -2045,6 +2256,7 @@ export class VariantSession {
         where: { id: intent.id },
         data: { status: "NOT_APPLIED", resolvedAt: now },
       });
+      await releaseCreateClaims(tx, ctx.link.id, createdSkus(work));
       const logged = await tx.syncConflict.findMany({
         where: {
           workspaceId: ctx.link.workspaceId,

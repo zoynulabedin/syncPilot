@@ -20,7 +20,9 @@ import { FakeShopify as StockFake } from "../two-store/fake-shopify";
  * on the next create, a refused create, an asynchronous create, images that stay
  * processing or fail, levels created at every location (T6), and the app's own echoes.
  * Package 7's delete and the twin's levels at every location are answered too, so the
- * delete flow runs against copies the app made.
+ * delete flow runs against copies the app made, and package 5's three variant mutations,
+ * so passes run on copied products; a person adds, edits and removes variants with
+ * addVariant, editVariant and removeVariant.
  */
 export type CatVariant = {
   id: string;
@@ -354,6 +356,76 @@ export class CatalogFake extends StockFake {
       },
     });
   }
+  /** The variant mutations (package 5) that reached a store. */
+  variantWrites(shop?: string) {
+    return this.catalogCalls.filter(
+      (call) =>
+        ["SyncPilotVariantsUpdate", "SyncPilotVariantsCreate", "SyncPilotVariantsDelete"].includes(
+          call.operation,
+        ) &&
+        (!shop || call.shop === shop),
+    );
+  }
+  /** A person adds a variant in the admin, stocked at the store's first location. */
+  addVariant(
+    shop: string,
+    productId: string,
+    spec: Partial<CatVariant> & { size: string; stock?: number },
+  ) {
+    const product = this.get(shop, productId)!;
+    const n = ++numbers;
+    const now = this.now();
+    const { size, stock, ...fields } = spec;
+    const variant: CatVariant = {
+      id: `gid://shopify/ProductVariant/${n}`,
+      sku: `SKU-${n}`,
+      barcodes: [],
+      price: "10.00",
+      compareAtPrice: null,
+      taxable: true,
+      inventoryPolicy: "DENY",
+      position: product.variants.length + 1,
+      updatedAt: now,
+      options: [[product.options[0].name, size]],
+      mediaId: null,
+      item: `gid://shopify/InventoryItem/${n}`,
+      tracked: true,
+      requiresShipping: true,
+      weight: { value: 100, unit: "GRAMS" },
+      cost: null,
+      country: null,
+      hs: null,
+      ...fields,
+    };
+    product.variants.push(variant);
+    if (!product.options[0].values.includes(size)) product.options[0].values.push(size);
+    product.updatedAt = now;
+    const location = this.shops.get(shop)?.locations[0]?.id;
+    if (variant.tracked && location)
+      this.stock(shop, variant.item, location, stock ?? 5, { product: product.id });
+    else this.store(shop).items.set(variant.item, { tracked: variant.tracked, product: product.id });
+    return variant;
+  }
+  /** A person edits one variant's fields in the admin. */
+  editVariant(shop: string, productId: string, variantId: string, patch: Partial<CatVariant>) {
+    const product = this.get(shop, productId)!;
+    const variant = product.variants.find((v) => v.id === variantId)!;
+    Object.assign(variant, patch);
+    variant.updatedAt = product.updatedAt = this.now();
+    return variant;
+  }
+  /** A person removes one variant in the admin. */
+  removeVariant(shop: string, productId: string, variantId: string) {
+    const product = this.get(shop, productId)!;
+    const variant = product.variants.find((v) => v.id === variantId)!;
+    product.variants = product.variants.filter((v) => v.id !== variantId);
+    const value = variant.options[0][1];
+    if (!product.variants.some((v) => v.options[0][1] === value))
+      product.options[0].values = product.options[0].values.filter((v) => v !== value);
+    this.store(shop).items.delete(variant.item);
+    product.updatedAt = this.now();
+  }
+
   /** A person deletes a product in the admin. */
   async remove(shop: string, id: string, deliver = true) {
     this.catalog.get(shop)?.delete(id);
@@ -895,6 +967,10 @@ export class CatalogFake extends StockFake {
           },
         };
       }
+      case "SyncPilotVariantsUpdate":
+      case "SyncPilotVariantsCreate":
+      case "SyncPilotVariantsDelete":
+        return this.variantWrite(shop, operation, products, variables);
       case "SyncPilotTagsAdd":
       case "SyncPilotTagsRemove": {
         const product = products.get(String(variables.id));
@@ -910,6 +986,112 @@ export class CatalogFake extends StockFake {
       }
     }
     throw new SyncError("PARTIAL_GRAPHQL_ERROR", `The fake does not answer ${operation}.`);
+  }
+
+  /** Package 5's variant mutations, as the 2026-10 documents describe them. */
+  private variantWrite(
+    shop: string,
+    operation: string,
+    products: Map<string, CatProduct>,
+    variables: Record<string, unknown>,
+  ) {
+    const product = products.get(String(variables.productId));
+    const field = {
+      SyncPilotVariantsUpdate: "productVariantsBulkUpdate",
+      SyncPilotVariantsCreate: "productVariantsBulkCreate",
+      SyncPilotVariantsDelete: "productVariantsBulkDelete",
+    }[operation]!;
+    const refuse = (code: string) => ({
+      [field]: {
+        product: null,
+        productVariants: null,
+        userErrors: [{ code, field: ["id"], message: code }],
+      },
+    });
+    if (!product) return refuse("PRODUCT_DOES_NOT_EXIST");
+    const apply = (variant: CatVariant, input: Record<string, unknown>) => {
+      if (typeof input.price === "string") variant.price = input.price;
+      if (input.compareAtPrice !== undefined)
+        variant.compareAtPrice = (input.compareAtPrice as string | null) ?? null;
+      if (typeof input.taxable === "boolean") variant.taxable = input.taxable;
+      if (typeof input.inventoryPolicy === "string") variant.inventoryPolicy = input.inventoryPolicy;
+      if (Array.isArray(input.barcodes))
+        variant.barcodes = (input.barcodes as { value: string; type?: string }[]).map((b) => ({
+          ...b,
+        }));
+      const item = input.inventoryItem as Record<string, unknown> | undefined;
+      if (item) {
+        if (item.sku !== undefined) variant.sku = (item.sku as string) || null;
+        if (typeof item.tracked === "boolean") variant.tracked = item.tracked;
+        if (typeof item.requiresShipping === "boolean") variant.requiresShipping = item.requiresShipping;
+        const weight = (item.measurement as { weight?: { value: number; unit: string } } | undefined)
+          ?.weight;
+        if (weight) variant.weight = { ...weight };
+        if (typeof item.cost === "string") variant.cost = item.cost;
+      }
+      variant.updatedAt = this.now();
+      this.store(shop).items.set(variant.item, { tracked: variant.tracked, product: product.id });
+    };
+    const written: CatVariant[] = [];
+    if (operation === "SyncPilotVariantsUpdate") {
+      const inputs = variables.variants as Record<string, unknown>[];
+      if (inputs.some((input) => !product.variants.some((v) => v.id === input.id)))
+        return refuse("PRODUCT_VARIANT_DOES_NOT_EXIST");
+      for (const input of inputs) {
+        const variant = product.variants.find((v) => v.id === input.id)!;
+        apply(variant, input);
+        written.push(variant);
+      }
+    } else if (operation === "SyncPilotVariantsCreate") {
+      for (const input of variables.variants as Record<string, unknown>[]) {
+        const values = input.optionValues as { optionName: string; name: string }[];
+        const n = ++numbers;
+        const variant: CatVariant = {
+          id: `gid://shopify/ProductVariant/${n}`,
+          sku: null,
+          barcodes: [],
+          price: "0",
+          compareAtPrice: null,
+          taxable: true,
+          inventoryPolicy: "DENY",
+          position: product.variants.length + 1,
+          updatedAt: this.now(),
+          options: values.map((v) => [v.optionName, v.name] as [string, string]),
+          mediaId: null,
+          item: `gid://shopify/InventoryItem/${n}`,
+          tracked: false,
+          requiresShipping: true,
+          weight: null,
+          cost: null,
+          country: null,
+          hs: null,
+        };
+        apply(variant, input);
+        product.variants.push(variant);
+        for (const value of values) {
+          const option = product.options.find((o) => o.name === value.optionName)!;
+          if (!option.values.includes(value.name)) option.values.push(value.name);
+        }
+        written.push(variant);
+      }
+    } else {
+      const ids = variables.variantsIds as string[];
+      if (ids.some((id) => !product.variants.some((v) => v.id === id)))
+        return refuse("AT_LEAST_ONE_VARIANT_DOES_NOT_BELONG_TO_THE_PRODUCT");
+      for (const id of ids)
+        this.store(shop).items.delete(product.variants.find((v) => v.id === id)!.item);
+      product.variants = product.variants.filter((v) => !ids.includes(v.id));
+    }
+    product.updatedAt = this.now();
+    return {
+      [field]: {
+        product: { id: product.id, updatedAt: iso(product.updatedAt) },
+        ...(operation === "SyncPilotVariantsDelete"
+          ? {}
+          : { productVariants: written.map((v) => this.variantNode(v)) }),
+        userErrors: [],
+      },
+    };
   }
 
   private async productSet(

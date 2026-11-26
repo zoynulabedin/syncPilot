@@ -1928,6 +1928,161 @@ export async function deleteNow(actor: Actor, input: unknown) {
   });
 }
 
+// ---- Held variant rows (5.4 Variants step 4, package 5) ----
+
+const rowInput = z.object({ rowId: z.string().min(1).max(100) }).strict();
+
+/** A DELETE_HELD variant row of an ACTIVE link of this workspace's pair, and its removed side. */
+async function heldVariantRow(
+  tx: Tx,
+  workspaceId: string,
+  pair: StorePair,
+  rowId: string,
+) {
+  const row = await tx.variantMapping.findFirst({
+    where: { id: rowId, workspaceId },
+    include: { productMapping: true },
+  });
+  const link = row?.productMapping;
+  if (!row || !link) throw notFound();
+  await pairLink(tx, workspaceId, pair, link.id);
+  const removed = objectOf(row.lastCopy).removedSide;
+  if (row.state !== "DELETE_HELD" || (removed !== "A" && removed !== "B"))
+    throw new DomainError(
+      "VARIANT_STATE",
+      "This variant is not waiting for a removal.",
+      409,
+    );
+  if (link.state !== "ACTIVE")
+    throw new DomainError(
+      "LINK_STATE",
+      "This product is not syncing, so its variants wait.",
+      409,
+    );
+  return { row, link, removed: removed as Side };
+}
+
+/** The link's pass for an owner's choice on a held variant row, under a key of its own. */
+async function queueVariantChoice(
+  tx: Tx,
+  input: {
+    link: ProductMapping;
+    pair: StorePair;
+    rowId: string;
+    action: "DELETE_NOW" | "KEEP_IT";
+    auditId: string;
+    now: Date;
+  },
+) {
+  const rows = await tx.dirtyResource.findMany({
+    where: { productMappingId: input.link.id, kind: "PRODUCT" },
+    select: { version: true },
+  });
+  const version = rows.reduce((sum, row) => sum + row.version, 0n);
+  return queueJob(tx, {
+    idempotencyKey: jobKeys.byOwner(jobKeys.pass(input.link.id, version), input.auditId),
+    workspaceId: input.link.workspaceId,
+    operation: "PRODUCT_PASS",
+    sourceShop: input.pair.sourceShop,
+    targetShop: input.pair.targetShop,
+    lane: LANES.LIVE,
+    linkId: input.link.id,
+    payload: {
+      trigger: "owner",
+      ownerAt: input.now.toISOString(),
+      full: true,
+      variantChoice: { rowId: input.rowId, action: input.action, auditId: input.auditId },
+    },
+    availableAt: input.now,
+  });
+}
+
+/**
+ * Delete now on a held variant row (5.4 Variants step 4): owner only, audited, needs both
+ * delete gates open now for the direction whose store loses the variant, and counts in
+ * the guard again at the pass's removal step, which removes the variant that stayed.
+ */
+export async function deleteVariantNow(actor: Actor, input: unknown) {
+  const { rowId } = rowInput.parse(input);
+  return serial(async (tx) => {
+    const { automation, now, workspaceId, pair } = await ownerPair(actor, tx);
+    const { row, link, removed } = await heldVariantRow(tx, workspaceId, pair, rowId);
+    assertDeleteRun(automation);
+    const switches = writeGates();
+    if (!switches.SYNC)
+      throw new DomainError("WRITES_DISABLED", "Writes are off on the server.", 409);
+    if (!deleteGatesOpen(automation, removed, switches))
+      throw new DomainError(
+        "DELETES_CLOSED",
+        switches.DELETE
+          ? `Deletes from ${shopOfSide(pair, removed)} to ${shopOfSide(pair, otherSide(removed))} are not approved. Approve that direction first.`
+          : "Product deletes are off on the server.",
+        409,
+      );
+    if (readHolds(automation.holds)[holdKey("VARIANT_REMOVALS", removed)]?.held)
+      throw new DomainError(
+        "GUARD_HELD",
+        `Variant removals from ${shopOfSide(pair, removed)} are stopped by the safety limit. Choose Let these through first.`,
+        409,
+      );
+    const event = await tx.auditEvent.create({
+      data: {
+        actor: actorKey(actor),
+        shopDomain: actor.shop,
+        workspaceId,
+        action: "VARIANT_DELETE_NOW",
+        resourceType: "VariantMapping",
+        resourceId: row.id,
+        details: { removedSide: removed, link: link.id },
+      },
+    });
+    const job = await queueVariantChoice(tx, {
+      link,
+      pair,
+      rowId: row.id,
+      action: "DELETE_NOW",
+      auditId: event.id,
+      now,
+    });
+    return { queued: true, jobId: job.id };
+  });
+}
+
+/**
+ * Keep it on a held variant row: owner only, audited. The pass creates the variant again
+ * in the store that removed it, from the one that stayed, and the row returns to ACTIVE.
+ */
+export async function keepVariant(actor: Actor, input: unknown) {
+  const { rowId } = rowInput.parse(input);
+  return serial(async (tx) => {
+    const { automation, now, workspaceId, pair } = await ownerPair(actor, tx);
+    const { row, link, removed } = await heldVariantRow(tx, workspaceId, pair, rowId);
+    assertDeleteRun(automation);
+    if (!writeGates().SYNC)
+      throw new DomainError("WRITES_DISABLED", "Writes are off on the server.", 409);
+    const event = await tx.auditEvent.create({
+      data: {
+        actor: actorKey(actor),
+        shopDomain: actor.shop,
+        workspaceId,
+        action: "VARIANT_KEPT",
+        resourceType: "VariantMapping",
+        resourceId: row.id,
+        details: { removedSide: removed, link: link.id },
+      },
+    });
+    const job = await queueVariantChoice(tx, {
+      link,
+      pair,
+      rowId: row.id,
+      action: "KEEP_IT",
+      auditId: event.id,
+      now,
+    });
+    return { queued: true, jobId: job.id };
+  });
+}
+
 /** The links a delete hold on this side keeps waiting: every pending delete from that side. */
 async function heldDeletes(
   tx: Tx,
