@@ -7,8 +7,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * The switch-on page, rebuilt in place (WPAS-v2 section 9): its loader and actions map
  * the form to the switch-on services, and the page shows the two statements, the
- * pre-selected publications and Watch only while OFF. The services are tested on real
- * PostgreSQL in tests/integration/first-copy.
+ * pre-selected publications, the optional approval of deletes that reach the copy store
+ * and Watch only while OFF. The services are tested on real PostgreSQL in
+ * tests/integration/first-copy and tests/integration/deletes/copies.test.ts.
  */
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(),
@@ -117,6 +118,20 @@ const page = (overrides: Record<string, unknown> = {}) => ({
   preparing: false,
   copy: null,
   switches: { SYNC: true, INVENTORY: true, AUTOMATIC: false, DELETE: false },
+  deleteOffers: {
+    A: {
+      direction: "A_TO_B",
+      statement: `Deleting a product in ${shop} (the origin) deletes it in ${partner}.`,
+      approvedBy: null,
+      approvedAt: null,
+    },
+    B: {
+      direction: "B_TO_A",
+      statement: `Deleting a product in ${partner} (the origin) deletes it in ${shop}.`,
+      approvedBy: null,
+      approvedAt: null,
+    },
+  },
   ...overrides,
 });
 function render(data: Record<string, unknown>) {
@@ -159,9 +174,32 @@ describe("the switch-on page's loader and actions", () => {
       previewId: "preview-1",
       noOtherWriter: true,
       oversell: false,
+      approveDeletes: false,
       publications: { A: ["pub-a-online"], B: ["pub-b-online"] },
       winners: { "link-9": "B" },
       targetMode: "CLAMP",
+    });
+  });
+
+  it("sends the optional delete approval only when ticked, and says it was given", async () => {
+    signIn(owner);
+    mocks.startPair.mockResolvedValue({ second: false, deleteApproval: "A_TO_B" });
+    const result = await action(
+      post([
+        ["intent", "start"],
+        ["previewId", "preview-1"],
+        ["noOtherWriter", "on"],
+        ["oversell", "on"],
+        ["approveDeletes", "on"],
+      ]),
+    );
+    expect(mocks.startPair).toHaveBeenCalledWith(
+      owner,
+      expect.objectContaining({ approveDeletes: true }),
+    );
+    expect(result).toEqual({
+      success:
+        "Started: the first copy is running. The dashboard shows its progress. Deletes that reach the copy store are approved.",
     });
   });
 
@@ -207,6 +245,34 @@ describe("the switch-on page", () => {
     expect(html).toContain('name="winner:link-9"');
     expect(html).toContain("longer than 30");
     expect(html).toContain("1 GIFT_CARD");
+  });
+
+  it("offers the one delete direction that reaches the copy store, with its statement, and only as an option", () => {
+    const html = render(page());
+    expect(html).toContain(
+      `Deleting a product in ${shop} (the origin) deletes it in ${partner}.`,
+    );
+    expect(html).not.toContain(
+      `Deleting a product in ${partner} (the origin) deletes it in ${shop}.`,
+    );
+    expect(html).toContain("It does not check for open orders");
+    expect(html).toMatch(/type="checkbox" name="approveDeletes"\/>/);
+    expect(html).not.toMatch(/name="approveDeletes" required/);
+    const approved = page();
+    approved.deleteOffers.A.approvedBy = `${shop}:101` as never;
+    expect(render(approved)).toContain("Already approved.");
+    expect(render(approved)).not.toContain('name="approveDeletes"');
+    // Neither store has products: the statement follows the origin the owner picks.
+    const choice = render(
+      page({
+        preview: {
+          ...page().preview,
+          figures: { ...figures, origin: null, originChoice: true },
+        },
+      }),
+    );
+    expect(choice).toContain(`deletes it in ${partner}.`);
+    expect(choice).toContain(`deletes it in ${shop}.`);
   });
 
   it("offers Watch only only while the pair is off", () => {

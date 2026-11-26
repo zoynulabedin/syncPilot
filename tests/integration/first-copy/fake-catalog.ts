@@ -19,6 +19,8 @@ import { FakeShopify as StockFake } from "../two-store/fake-shopify";
  * Gates are checked as shopifyRequest checks them. Faults: a lost request or response
  * on the next create, a refused create, an asynchronous create, images that stay
  * processing or fail, levels created at every location (T6), and the app's own echoes.
+ * Package 7's delete and the twin's levels at every location are answered too, so the
+ * delete flow runs against copies the app made.
  */
 export type CatVariant = {
   id: string;
@@ -143,6 +145,10 @@ export class CatalogFake extends StockFake {
   echo = true;
   /** Asynchronous creates waiting for their first poll. */
   operations = new Map<string, () => CatProduct>();
+  /** The productDelete calls that reached a store. */
+  deletes() {
+    return this.catalogCalls.filter((call) => call.operation === "SyncPilotProductDelete");
+  }
   /** Called before each catalog call is answered. */
   beforeCall?: (call: CatalogCall) => void | Promise<void>;
 
@@ -717,6 +723,63 @@ export class CatalogFake extends StockFake {
       }
       case "SyncPilotProductSet":
         return this.productSet(shop, products, variables);
+      case "SyncPilotProductDelete": {
+        // Package 7's delete: gone at once; asynchronous above its sizes, with an operation.
+        const id = String((variables.input as { id: string }).id);
+        if (!products.has(id))
+          return {
+            productDelete: {
+              deletedProductId: null,
+              productDeleteOperation: null,
+              userErrors: [{ field: ["id"], message: "Product does not exist" }],
+            },
+          };
+        products.delete(id);
+        if (this.echo) await this.deliverProduct(shop, { id }, "PRODUCTS_DELETE");
+        return {
+          productDelete:
+            variables.synchronous === false
+              ? {
+                  deletedProductId: null,
+                  productDeleteOperation: {
+                    id: `gid://shopify/ProductDeleteOperation/${++numbers}`,
+                    status: "CREATED",
+                    deletedProductId: null,
+                    userErrors: [],
+                  },
+                  userErrors: [],
+                }
+              : { deletedProductId: id, productDeleteOperation: null, userErrors: [] },
+        };
+      }
+      case "SyncPilotItemLevels": {
+        // One inventory item's levels at every location of its store (the last copy).
+        const item = String(variables.id);
+        const known = this.store(shop).items.get(item);
+        if (!known) return { inventoryItem: null };
+        const nodes = [...this.store(shop).levels.entries()]
+          .filter(([key]) => key.startsWith(`${item}|`))
+          .map(([key, level]) => ({
+            id: `gid://shopify/InventoryLevel/${key}`,
+            isActive: level.active,
+            updatedAt: level.updatedAt.toISOString(),
+            location: { id: key.slice(item.length + 1), isActive: true },
+            quantities: [
+              { name: "available", quantity: level.available, updatedAt: null },
+              { name: "on_hand", quantity: level.available + level.committed, updatedAt: null },
+              { name: "committed", quantity: level.committed, updatedAt: null },
+            ],
+          }));
+        return {
+          inventoryItem: {
+            id: item,
+            sku: null,
+            tracked: known.tracked,
+            trackedEditable: { locked: false, reason: null },
+            inventoryLevels: page(nodes, variables.after, 50),
+          },
+        };
+      }
       case "SyncPilotProductOperation": {
         const run = this.operations.get(String(variables.id));
         const product = run ? run() : null;

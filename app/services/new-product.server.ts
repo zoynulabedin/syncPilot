@@ -3,6 +3,7 @@ import { Prisma, type SyncJob } from "@prisma/client";
 import prisma from "../db.server";
 import { excludedKind, skusOf } from "../domain/first-copy";
 import { holdKey } from "../domain/guard-limits";
+import { DomainError } from "../domain/guards";
 import { jobTrigger, LANES } from "../domain/job-operations";
 import { PRODUCT_CORE_QUERY } from "../domain/product-operations";
 import { jobMode } from "../domain/run-mode";
@@ -11,6 +12,7 @@ import { SyncError } from "../domain/sync";
 import { PRODUCT_VARIANTS_PAGE, PRODUCT_VARIANTS_QUERY } from "../domain/sync-operations";
 import { writeGates } from "../domain/write-gates";
 import { databaseNow } from "./database-clock.server";
+import { takeStray } from "./delete-flow.server";
 import {
   classifyProduct,
   informationRow,
@@ -207,9 +209,40 @@ async function runNewProduct(
       if (attached) return end("ATTACHED", { link: link.id });
       return end("ATTACH_RACED", { link: link.id });
     }
-    // A stray (the copy of an ABANDONED or DELETED link) or a marker no link explains:
-    // ORPHAN_MARKER until package 7, whose Treat as new copies it as a new product.
+    // A stray (the copy of an ABANDONED or DELETED link) or a marker no link explains.
     if (observing) return end("WOULD_HOLD", { code: "ORPHAN_MARKER", marker });
+    if (link && ["ABANDONED", "DELETED"].includes(link.state)) {
+      // The app's own stray (5.3 step 2): the link takes it and enters 5.5 stage 1 with
+      // the other side deleted; stage 3 then keeps it as the copy or deletes it as a twin.
+      let taken: boolean;
+      try {
+        taken = await prisma.$transaction(async (tx) => {
+          const now = await databaseNow(tx);
+          const took = await takeStray(
+            tx,
+            {
+              automationId: automation.id,
+              pair,
+              link,
+              side,
+              gid: payload.gid,
+              trigger,
+            },
+            now,
+          );
+          if (took) await processed(tx, payload, link.id);
+          return took;
+        });
+      } catch (error) {
+        // The link left ABANDONED or DELETED meanwhile: decide again from the start.
+        if (error instanceof DomainError && error.code === "LINK_STATE")
+          return rescheduleJob(job, workerId, 1_000, "LINK_CHANGED");
+        throw error;
+      }
+      if (taken) return end("STRAY_TAKEN", { link: link.id, marker });
+      // The link holds no GID on the other side: nothing to keep it against.
+    }
+    // ORPHAN_MARKER, whose Treat as new copies it as a new product.
     await prisma.$transaction(async (tx) => {
       await openRow(tx, {
         workspaceId: job.workspaceId,

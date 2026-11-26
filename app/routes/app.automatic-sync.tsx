@@ -35,7 +35,9 @@ import {
 /**
  * Turning on, once (WPAS-v2 section 9): the store checks, the location map, the
  * preview with its publications, links made by hand and their winners, the trial tag,
- * the two statements, and Watch only or Start. Delete approvals join in package 7.
+ * the two statements, the optional approval of deletes that reach the copy store, and
+ * Watch only or Start. The approval of deletes that reach the origin is given later, on
+ * Deleted products.
  */
 export const loader = pageLoader(async ({ request }: LoaderFunctionArgs) =>
   getSwitchOn(requireActor(await authenticate.admin(request))),
@@ -76,6 +78,7 @@ export async function action({ request }: ActionFunctionArgs) {
         previewId: textField(form, "previewId"),
         noOtherWriter: checked(form, "noOtherWriter"),
         oversell: checked(form, "oversell"),
+        approveDeletes: checked(form, "approveDeletes"),
         publications: {
           A: form.getAll("publicationA").map(String),
           B: form.getAll("publicationB").map(String),
@@ -84,10 +87,13 @@ export async function action({ request }: ActionFunctionArgs) {
         ...(origin === "A" || origin === "B" ? { originSide: origin } : {}),
         ...(mode === "MIRROR" || mode === "CLAMP" ? { targetMode: mode } : {}),
       });
+      const started = result.second
+        ? "Started again: the rest of the catalog is being copied."
+        : "Started: the first copy is running. The dashboard shows its progress.";
       return {
-        success: result.second
-          ? "Started again: the rest of the catalog is being copied."
-          : "Started: the first copy is running. The dashboard shows its progress.",
+        success: result.deleteApproval
+          ? `${started} Deletes that reach the copy store are approved.`
+          : started,
       };
     }
     return { error: "Choose a valid action." };
@@ -133,6 +139,56 @@ function Publications({
   );
 }
 
+type DeleteOffer = {
+  direction: string;
+  statement: string;
+  approvedBy: string | null;
+  approvedAt: string | null;
+};
+
+/**
+ * The one delete approval switch-on offers (section 9): deletes in the origin reach the
+ * copy store. Optional; without it those deletes wait for Delete now.
+ */
+function DeleteApproval({
+  offers,
+  origin,
+  deletesOn,
+}: {
+  offers: Record<"A" | "B", DeleteOffer>;
+  origin: "A" | "B" | null;
+  deletesOn: boolean;
+}) {
+  const shown = origin ? [offers[origin]] : [offers.A, offers.B];
+  const approved = shown.length === 1 && shown[0].approvedBy;
+  return (
+    <fieldset className="sp-fieldset">
+      <legend>Deletes that reach the copy store (optional)</legend>
+      {shown.map((offer) => (
+        <p key={offer.direction}>
+          {!origin && "If you choose this origin: "}
+          {offer.statement}
+        </p>
+      ))}
+      <p className="sp-muted">
+        A delete waits out a grace period first, and its last copy is kept on
+        Deleted products. It does not check for open orders on the product it
+        deletes. Product deletes are {deletesOn ? "on" : "off"} on the server.
+        Without this approval those deletes wait for Delete now. Deletes that
+        reach the origin are approved later, on Deleted products.
+      </p>
+      {approved ? (
+        <p className="sp-muted">Already approved.</p>
+      ) : (
+        <label className="sp-checkbox">
+          <input type="checkbox" name="approveDeletes" />
+          <span>Approve these deletes</span>
+        </label>
+      )}
+    </fieldset>
+  );
+}
+
 function Preview({
   figures,
   pair,
@@ -140,6 +196,8 @@ function Preview({
   expiresAt,
   canManage,
   status,
+  deleteOffers,
+  deletesOn,
 }: {
   figures: Figures;
   pair: { A: string; B: string };
@@ -147,6 +205,8 @@ function Preview({
   expiresAt: string | Date;
   canManage: boolean;
   status: string;
+  deleteOffers: Record<"A" | "B", DeleteOffer>;
+  deletesOn: boolean;
 }) {
   const origin = figures.origin;
   const shop = (side: "A" | "B") => pair[side];
@@ -297,6 +357,11 @@ function Preview({
               go through. SyncPilot flags it, and a person resolves it.
             </span>
           </label>
+          <DeleteApproval
+            offers={deleteOffers}
+            origin={figures.originChoice ? null : origin}
+            deletesOn={deletesOn}
+          />
           <p className="sp-muted">
             To remove copies later, Turn off first. While the pair is on or
             paused, deleting a copy deletes the original once deletes are on.
@@ -401,6 +466,8 @@ export default function AutomaticSync() {
           expiresAt={preview.expiresAt}
           canManage={canManage}
           status={status}
+          deleteOffers={data.deleteOffers}
+          deletesOn={switches.DELETE}
         />
       ) : (
         <Section title="Preview">

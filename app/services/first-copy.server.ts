@@ -82,6 +82,7 @@ import {
   windowTrigger,
 } from "./copy-publish.server";
 import { databaseNow } from "./database-clock.server";
+import { deleteSeen } from "./delete-flow.server";
 import { endJobWith, rescheduleJob } from "./job-steps.server";
 import { mappedLocations } from "./product-links.server";
 import { holdSide, lockAutomation } from "./product-guard.server";
@@ -100,7 +101,9 @@ import {
  * any write, PRODUCT_COPY's steps a to g, PRODUCT_PUBLISH (h) and MEDIA_FOLLOWUP (i), the
  * run's end, and re-arm from state. Every read and write names one shop and uses that
  * store's own token; no transaction stays open across a Shopify call. A gone origin, or
- * a copy a person deleted, goes to DELETE_HELD until package 7.
+ * a copy a person deleted, enters the delete flow (delete-flow.server.ts, 5.5 stage 1).
+ * Keep it and Restore queue PRODUCT_COPY too, from the twin's side into the store that
+ * deleted the product.
  */
 type Tx = Prisma.TransactionClient;
 const MINUTE = 60_000;
@@ -122,6 +125,8 @@ export const MEDIA_TIMEOUT_MS = 30 * MINUTE;
 const KEY_WINDOW_MS = 10 * MINUTE;
 const DEFER_MS = MINUTE;
 const LIVE_LINK_STATES = ["QUEUED", "COPYING"];
+/** A copy that landed and then entered the delete flow still counts as copied. */
+const COPY_LANDED_DELETES = ["DELETE_WAIT", "DELETE_HELD", "DELETING", "DELETED"];
 
 /** Test-only crash points between the effects of a copy. Never set outside tests. */
 export const copyHooks: {
@@ -582,13 +587,26 @@ export type CopyPayload = {
   /** Copy with a new handle: sends none. */
   newHandle?: boolean;
   goneTries?: number;
+  /** Keep it or Restore (5.5 stage 2): recreates the deleted product from its twin. */
+  reason?: "KEEP_IT" | "RESTORE";
 };
+/** The round in a key `copy:<linkId>:<copyRound>`, as Keep it and Restore queue it. */
+function roundOfKey(job: SyncJob) {
+  const match = /^copy:(.+):(\d+)$/.exec(job.idempotencyKey ?? "");
+  return match && match[1] === job.linkId ? Number(match[2]) : null;
+}
 function copyPayloadOf(job: SyncJob): CopyPayload | null {
   const raw = asObject(job.payload);
-  if (typeof raw.round !== "number" || (raw.fromSide !== "A" && raw.fromSide !== "B"))
+  const reason =
+    raw.reason === "KEEP_IT" || raw.reason === "RESTORE" ? raw.reason : undefined;
+  // Keep it and Restore carry no round: it is the key's.
+  const round =
+    typeof raw.round === "number" ? raw.round : reason ? roundOfKey(job) : null;
+  if (round === null || (raw.fromSide !== "A" && raw.fromSide !== "B"))
     return null;
   return {
-    round: raw.round,
+    round,
+    reason,
     fromSide: raw.fromSide,
     runId: typeof raw.runId === "string" ? raw.runId : undefined,
     copyAnyway: typeof raw.copyAnyway === "number" ? raw.copyAnyway : undefined,
@@ -651,53 +669,50 @@ async function holdLink(
 }
 
 /**
- * The delete flow, cut short until package 7: the link takes both GIDs and goes to
- * DELETE_HELD with `deletedSide`. Nothing is deleted in either store.
+ * The delete flow (5.2 b and e): in one fenced transaction, the link takes the copy's GID
+ * when one was found, the round's COPY intent becomes APPLIED because that copy landed,
+ * the claims are released, and the link enters 5.5 stage 1 with the gone side deleted,
+ * as a delete seen now. Nothing is deleted in either store here: PRODUCT_DELETE decides
+ * at the due time, under the grace, the last copy, the guard and both delete gates.
  */
-async function deleteHeld(
+async function deleteFlow(
   ctx: CopyContext,
   input: { deletedSide: Side; targetGid: string | null; intentId?: string },
 ) {
-  const switches = writeGates();
-  const approval =
-    input.deletedSide === "A"
-      ? ctx.automation.deleteAtoB
-      : ctx.automation.deleteBtoA;
-  await prisma.$transaction(async (tx) => {
+  const seen = await prisma.$transaction(async (tx) => {
     const link = await stillCopying(tx, ctx);
-    if (!link) return;
+    if (!link) return null;
     const now = await databaseNow(tx);
-    await tx.productMapping.update({
-      where: { id: link.id },
-      data: {
-        ...(input.targetGid
-          ? { [columnOf(link, ctx.pair, ctx.to)]: input.targetGid }
-          : {}),
-        state: "DELETE_HELD",
-        deletedSide: input.deletedSide,
-        deleteGatesOpenAtSeen: switches.DELETE && !!approval,
-      },
-    });
+    const adopted = input.targetGid
+      ? await tx.productMapping.update({
+          where: { id: link.id },
+          data: { [columnOf(link, ctx.pair, ctx.to)]: input.targetGid },
+        })
+      : link;
     if (input.intentId)
       await tx.writeIntent.updateMany({
         where: { id: input.intentId, status: "PENDING" },
         data: { status: "APPLIED", resolvedAt: now },
       });
     await releaseClaims(tx, link.id);
-    await tx.auditEvent.create({
-      data: {
+    return deleteSeen(
+      tx,
+      {
+        automationId: ctx.automation.id,
+        pair: ctx.pair,
+        link: adopted,
+        side: input.deletedSide,
+        trigger: ctx.trigger,
         actor: "system:copy",
-        shopDomain: shopOfSide(ctx.pair, input.deletedSide),
-        workspaceId: link.workspaceId,
-        action: "PRODUCT_DELETE_HELD",
-        resourceType: "ProductMapping",
-        resourceId: link.id,
-        details: { deletedSide: input.deletedSide, during: "COPY" },
       },
-    });
+      now,
+    );
   });
-  return endJobWith(ctx.job, ctx.workerId, "DELETE_HELD", {
+  if (!seen) return endJobWith(ctx.job, ctx.workerId, "STALE_ROUND", {});
+  return endJobWith(ctx.job, ctx.workerId, "DELETE_SEEN", {
     deletedSide: input.deletedSide,
+    dueAt: seen.dueAt.toISOString(),
+    gatesOpen: seen.gatesOpen,
   });
 }
 
@@ -711,7 +726,10 @@ async function stopAt(ctx: CopyContext, reason: string, step: string) {
   return STOPPED;
 }
 
-/** Step b found the origin gone (5.2 b): the copy, if it landed, enters the delete flow. */
+/**
+ * Step b found the origin gone (5.2 b): if step e's lookup finds the copy, the link adopts
+ * it and enters the delete flow with the origin side gone; otherwise ABANDONED.
+ */
 async function originGone(ctx: CopyContext, intent: WriteIntent | null) {
   let proven: boolean;
   try {
@@ -734,7 +752,7 @@ async function originGone(ctx: CopyContext, intent: WriteIntent | null) {
   }
   const copy = await findCopy(ctx.toShop, ctx.link.linkKey);
   if (copy)
-    return deleteHeld(ctx, {
+    return deleteFlow(ctx, {
       deletedSide: ctx.from,
       targetGid: copy.id,
       intentId: intent?.id,
@@ -812,7 +830,7 @@ async function stepD(ctx: CopyContext, read: OriginRead) {
             firstCopyRunId: link.firstCopyRunId,
             id: { not: link.id },
             OR: [
-              { state: { in: ["COPYING", "ACTIVE", "DELETE_HELD"] } },
+              { state: { in: ["COPYING", "ACTIVE", ...COPY_LANDED_DELETES] } },
               { copySentAt: { not: null } },
             ],
           },
@@ -1256,8 +1274,8 @@ async function runCopy(
     return commitCopy(ctx, { intent, targetGid: copy.id, originRead: read });
   const ownTarget = productSides(ctx.link, pair)[to].productGid;
   if (ownTarget)
-    // A person deleted the copy: the delete flow, until package 7 DELETE_HELD.
-    return deleteHeld(ctx, {
+    // A person deleted the copy: the delete flow, with the copy's side gone.
+    return deleteFlow(ctx, {
       deletedSide: to,
       targetGid: null,
       intentId: intent.id,
@@ -1376,7 +1394,8 @@ async function commitCopy(
       throw error;
     }
     if (!live)
-      return deleteHeld(ctx, {
+      // The copy was found, then a person deleted it: the delete flow, its side gone.
+      return deleteFlow(ctx, {
         deletedSide: ctx.to,
         targetGid: input.targetGid,
         intentId: input.intent.id,
@@ -2534,7 +2553,9 @@ export async function runCounts(runId: string) {
   const excluded = by.EXCLUDED ?? 0;
   const failed = by.FAILED ?? 0;
   const copied =
-    (by.ACTIVE ?? 0) + (by.DELETE_HELD ?? 0) + (by.UNLINKED ?? 0);
+    (by.ACTIVE ?? 0) +
+    (by.UNLINKED ?? 0) +
+    COPY_LANDED_DELETES.reduce((sum, state) => sum + (by[state] ?? 0), 0);
   const total =
     rows.reduce((sum, row) => sum + row._count._all, 0) - excluded;
   return { copied, failed, excluded, total, held: by.HELD ?? 0 };
@@ -2575,9 +2596,25 @@ export async function rearmCopies(now: Date) {
     if (job?.status === "SUCCEEDED") continue;
     const found = await pairOfLink(link);
     if (!found) continue;
-    const from = ((link.originSide as Side | null) ??
-      (productSides(link, found.pair).A.productGid ? "A" : "B")) as Side;
     const previous = asObject(job?.payload);
+    // The side the round copies from: its own job's, else the one side holding a GID
+    // (Keep it copies from the twin, which need not be the origin), else the origin.
+    const sides = productSides(link, found.pair);
+    const only: Side | null =
+      sides.A.productGid && !sides.B.productGid
+        ? "A"
+        : sides.B.productGid && !sides.A.productGid
+          ? "B"
+          : null;
+    const from = (
+      previous.fromSide === "A" || previous.fromSide === "B"
+        ? previous.fromSide
+        : (only ?? (link.originSide as Side | null) ?? (sides.A.productGid ? "A" : "B"))
+    ) as Side;
+    const reason =
+      previous.reason === "KEEP_IT" || previous.reason === "RESTORE"
+        ? { reason: previous.reason }
+        : {};
     await prisma.$transaction(async (tx) => {
       await queueCopy(tx, {
         link,
@@ -2585,10 +2622,14 @@ export async function rearmCopies(now: Date) {
         fromSide: from,
         trigger: job ? jobTrigger(job.payload) : { trigger: "automatic" },
         lane: job?.lane ?? (link.firstCopyRunId ? LANES.FIRST_COPY : LANES.LIVE),
+        // A Keep it or Restore copy belongs to no run, so no run's allowance holds it.
         runId:
           typeof previous.runId === "string"
             ? previous.runId
-            : link.firstCopyRunId,
+            : "reason" in reason
+              ? null
+              : link.firstCopyRunId,
+        extra: reason,
         now,
       });
     });

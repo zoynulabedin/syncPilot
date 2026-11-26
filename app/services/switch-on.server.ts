@@ -34,6 +34,11 @@ import {
 import { getWorkspace, saveMapping } from "./control-plane.server";
 import { databaseNow } from "./database-clock.server";
 import {
+  deleteDirections,
+  recordDeleteApproval,
+  switchOnDirection,
+} from "./delete-flow.server";
+import {
   findCopy,
   insertCopyHoldExclusion,
   pairLinks,
@@ -904,6 +909,12 @@ const startInput = z
     winners: z.record(z.string().max(100), z.enum(["A", "B"])).optional(),
     originSide: z.enum(["A", "B"]).optional(),
     targetMode: z.enum(["MIRROR", "CLAMP"]).optional(),
+    /**
+     * Optional: the approval of deletes that reach the copy store (deletes in the origin
+     * delete the copy), the only direction this page offers (section 9). Without it that
+     * direction's deletes hold as DELETE_HELD until it is approved on Deleted products.
+     */
+    approveDeletes: z.boolean().optional(),
   })
   .strict();
 
@@ -915,7 +926,9 @@ const PERCENT_DRIFT = 0.05;
  * SYNC_WRITE_ENABLED and INVENTORY_WRITE_ENABLED exactly "true". It revokes standing
  * consents and disables the pair's old policies, links the links made by hand, turns
  * the pair ON (from OBSERVING, taking baselines again), writes the FirstCopyRun and
- * queues its feed. On an ON pair with a trial tag it is the second Start.
+ * queues its feed. On an ON pair with a trial tag it is the second Start. With
+ * `approveDeletes` it also records, in the same transaction and audited, the approval of
+ * deletes that reach the copy store: switchOnDirection(origin), and no other.
  */
 export async function startPair(actor: Actor, input: unknown) {
   const data = startInput.parse(input);
@@ -1092,6 +1105,37 @@ export async function startPair(actor: Actor, input: unknown) {
         } as Prisma.InputJsonObject,
       },
     });
+    // The one delete direction switch-on offers: deletes in the origin reach the copy.
+    const deleteDirection = data.approveDeletes ? switchOnDirection(origin) : null;
+    if (deleteDirection) {
+      await recordDeleteApproval(tx, {
+        automation: locked,
+        direction: deleteDirection,
+        by: actorKey(actor),
+        now,
+      });
+      const statement = deleteDirections(pair, {
+        ...locked,
+        originSide: origin,
+      }).find((d) => d.direction === deleteDirection)!;
+      await audit(
+        tx,
+        actor,
+        actor.shop,
+        workspaceId,
+        "DELETE_DIRECTION_APPROVED",
+        "PairAutomation",
+        locked.id,
+        {
+          direction: deleteDirection,
+          from: statement.from,
+          to: statement.to,
+          statement: statement.statement,
+          fromLosingStore: actor.shop === statement.to,
+          during: "START",
+        },
+      );
+    }
     const run = await tx.firstCopyRun.create({
       data: {
         workspaceId,
@@ -1130,9 +1174,10 @@ export async function startPair(actor: Actor, input: unknown) {
         publications: data.publications,
         trialTag: second ? null : figures.trialTag,
         linkedByHand: manual.length,
+        deleteApproval: deleteDirection,
       },
     );
-    return { runId: run.id, origin, second };
+    return { runId: run.id, origin, second, deleteApproval: deleteDirection };
   });
 }
 
@@ -1279,6 +1324,35 @@ export async function getSwitchOn(actor: Actor) {
     latestPreview(workspaceId),
     copyStatus(workspaceId),
   ]);
+  // The delete approval Start offers, for each store that can be the origin: deletes in
+  // the origin reach the copy store, named with both shop domains (section 9).
+  const deleteOffers = Object.fromEntries(
+    SIDES.map((origin) => {
+      const direction = switchOnDirection(origin);
+      const offer = deleteDirections(pair, {
+        deleteAtoB: automation?.deleteAtoB ?? null,
+        deleteBtoA: automation?.deleteBtoA ?? null,
+        originSide: origin,
+      }).find((d) => d.direction === direction)!;
+      return [
+        origin,
+        {
+          direction,
+          statement: offer.statement,
+          approvedBy: offer.approvedBy,
+          approvedAt: offer.approvedAt,
+        },
+      ];
+    }),
+  ) as Record<
+    Side,
+    {
+      direction: string;
+      statement: string;
+      approvedBy: string | null;
+      approvedAt: string | null;
+    }
+  >;
   return {
     paired: true as const,
     observedNow,
@@ -1291,6 +1365,7 @@ export async function getSwitchOn(actor: Actor) {
     ...preview,
     copy: status,
     switches,
+    deleteOffers,
   };
 }
 

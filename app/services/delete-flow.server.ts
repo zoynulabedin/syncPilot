@@ -14,6 +14,10 @@ import {
   holdKey,
   readHolds,
 } from "../domain/guard-limits";
+import {
+  PRODUCT_OPERATION_QUERY,
+  PRODUCT_PUBLICATIONS_QUERY,
+} from "../domain/first-copy-operations";
 import { DomainError } from "../domain/guards";
 import {
   jobKeys,
@@ -115,32 +119,6 @@ export const deleteHooks: {
     point: "intent-committed" | "mutation-returned" | "applied",
   ) => void | Promise<void>;
 } = {};
-
-// ---- Package 4's reads, verbatim from Appendix A. ----
-// TODO(lead, after package 4 merges): use package 4's exports of these two documents
-// from app/domain/product-operations.ts and drop these copies.
-const PRODUCT_PUBLICATIONS_QUERY = `#graphql
-  query SyncPilotProductPublications($id: ID!) {
-    product(id: $id) {
-      id
-      status
-      resourcePublicationsV2(first: 20, onlyPublished: true) {
-        nodes { publication { id catalog { title } } isPublished publishDate }
-      }
-    }
-  }
-`;
-const PRODUCT_OPERATION_QUERY = `#graphql
-  query SyncPilotProductOperation($id: ID!) {
-    productOperation(id: $id) {
-      __typename
-      status
-      product { id handle updatedAt descriptionHtml }
-      ... on ProductSetOperation { id userErrors { code field message } }
-      ... on ProductDeleteOperation { id deletedProductId userErrors { field message } }
-    }
-  }
-`;
 
 // ---- Directions and gates ----
 

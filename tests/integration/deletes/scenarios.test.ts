@@ -537,7 +537,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes", () => {
         idempotencyKey: `copy:${link.id}:1`,
         payload: { trigger: "owner", fromSide: "A", reason: "KEEP_IT" },
       });
-      // The copy (package 4) is deferred here; the delete never runs at the due time.
+      // The copy is deferred here; the delete never runs at the due time. The copy itself
+      // runs to the end in deletes/copies.test.ts.
       await prisma.syncJob.update({
         where: { id: copy.id },
         data: {
@@ -639,7 +640,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes", () => {
       expect(
         (after.holds as Record<string, unknown>)["PRODUCT_DELETES:B"],
       ).toBeUndefined();
-      // The copies back are package 4's: parked here.
+      // The copies back are parked here; deletes/copies.test.ts runs a Restore to the end.
       await prisma.syncJob.updateMany({
         where: { workspaceId: f.workspaceId, operation: "PRODUCT_COPY" },
         data: {

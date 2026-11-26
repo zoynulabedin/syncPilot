@@ -206,6 +206,8 @@ export async function switchOn(
     publications?: { A: string[]; B: string[] };
     start?: boolean;
     winners?: Record<string, "A" | "B">;
+    /** The Start form's optional approval of deletes that reach the copy store. */
+    approveDeletes?: boolean;
   } = {},
 ) {
   const { f } = d;
@@ -222,6 +224,7 @@ export async function switchOn(
       B: preview.figures.publications.B.filter((p) => p.selected).map((p) => p.id),
     },
     winners: options.winners,
+    ...(options.approveDeletes ? { approveDeletes: true } : {}),
   });
   await quietSweeps(f);
   return { preview, started };

@@ -216,7 +216,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
             personDeleted.delete(deleted.id);
           }
         }
-        // The copies Keep it queues belong to package 4: parked here.
+        // The copies Keep it queues are parked here; deletes/copies.test.ts runs them.
         await prisma.syncJob.updateMany({
           where: { workspaceId: f.workspaceId, operation: "PRODUCT_COPY" },
           data: {
