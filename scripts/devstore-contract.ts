@@ -3,9 +3,10 @@
  * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18;
  * package 3's product field cases T8 and T13; package 4's copy cases, run as their
  * own group after them when named with --copy-cases (scripts/lib/contract-copies.ts):
- * T2 for creates and updates, T6, T7 for the marker and a resend, T10, T15, T17; and
- * package 7's T14 with the delete parts of T2 and T9, which run last as the test
- * product's delete. Later packages add their cases here.
+ * T2 for creates and updates, T6, T7 for the marker and a resend, T10, T15, T17;
+ * package 5's T7R, T7's rewrite part; and package 7's T14 with the delete parts of T2
+ * and T9, which run last as the test product's delete. Later packages add their cases
+ * here.
  *
  * It refuses unless `shop.plan.partnerDevelopment` is true on the named shop, and uses
  * only the one product it creates. Writes go through shopifyRequest with the run's own
@@ -42,6 +43,7 @@ import {
 } from "../app/domain/first-copy-operations";
 import { COPY_CASES, runCopyCase, type CopyCase } from "./lib/contract-copies";
 import { caseT14, type DeleteRequest } from "./lib/contract-deletes";
+import { caseT7Rewrite, type RewriteRequest } from "./lib/contract-variants";
 
 // Appendix A, verbatim: the preflight read and the create (package 4 keeps both in
 // first-copy-operations.ts), the variant update, the delete.
@@ -83,6 +85,8 @@ export const STOCK_CASES = [
   "T3",
   "T4",
   "T5",
+  // T7's rewrite part (package 5); T7's marker and resend parts are package 4's.
+  "T7R",
   "T8",
   "T11",
   "T12",
@@ -543,6 +547,29 @@ async function runCase(name: Case, ctx: CaseContext): Promise<Result> {
     case "T14":
       // Runs last, as the test product's delete (runContract's finally).
       return { case: name, status: "SKIPPED", details: {} };
+    case "T7R": {
+      // "Use store A's" through identifier.id: matched variants keep ids, items, stock.
+      if (!writeGates().DELETE)
+        return {
+          case: name,
+          status: "SKIPPED",
+          details: {
+            reason:
+              "needs PRODUCT_DELETE_ENABLED=true for this run: a rewrite removes any variant its list omits",
+          },
+        };
+      const rewrite = (<T>(document: string, variables: Record<string, unknown>) =>
+        deps.request(ctx.shop, document, variables, {
+          trigger: "owner",
+          inventory: true,
+        }) as Promise<T>) as RewriteRequest;
+      const { pass, result } = await caseT7Rewrite(
+        rewrite,
+        ctx.product.id,
+        async (variantItem) => (await tools.read(variantItem)).available,
+      );
+      return { case: name, status: pass ? "PASS" : "FAIL", details: result };
+    }
     case "T8": {
       // Product field round trips; a pass's SEO input must keep the untouched sub-field.
       const trips = await caseT8(products, ctx.product.id);

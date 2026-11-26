@@ -229,8 +229,9 @@ describe("product pass operations", () => {
     const documents = Object.values(operations as Record<string, unknown>).filter(
       (value): value is string => typeof value === "string",
     );
-    // Package 3's eight, and package 7's SyncPilotItemLevels and SyncPilotProductDelete.
-    expect(documents).toHaveLength(10);
+    // Package 3's eight, package 7's SyncPilotItemLevels and SyncPilotProductDelete,
+    // and package 5's four variant operations.
+    expect(documents).toHaveLength(14);
     for (const document of documents) {
       const parsed = graphqlOperations(document);
       expect(parsed).toHaveLength(1);

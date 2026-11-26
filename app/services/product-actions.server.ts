@@ -306,8 +306,17 @@ export async function productManualWork(
 }
 
 /** Edits and statuses this package writes; the kinds of later packages join them there. */
-const EDIT_KINDS = ["CHANGED_FIELDS", "STATUS_AWAY", "AUTO_OVERWRITES"] as const;
+const EDIT_KINDS = [
+  "CHANGED_FIELDS",
+  "STATUS_AWAY",
+  "AUTO_OVERWRITES",
+  // Package 5's variant kinds.
+  "PRICES",
+  "SUSPICIOUS_PRICES",
+] as const;
 type EditKind = (typeof EDIT_KINDS)[number];
+/** Removals are let through, never undone (Restore is Keep it, package 7). */
+const REMOVAL_KINDS = ["VARIANT_REMOVALS"] as const;
 /** A wiped store, or one that answered for another, stops everything from its side. */
 const STOP_KINDS = ["WIPED", "SHOP_MISMATCH"] as const;
 const choiceInput = (action: GuardChoice["action"]) =>
@@ -316,7 +325,7 @@ const choiceInput = (action: GuardChoice["action"]) =>
       kind:
         action === "UNDO"
           ? z.enum(EDIT_KINDS)
-          : z.enum([...EDIT_KINDS, ...STOP_KINDS]),
+          : z.enum([...EDIT_KINDS, ...REMOVAL_KINDS, ...STOP_KINDS]),
       side: z.enum(["A", "B"]),
     })
     .strict();

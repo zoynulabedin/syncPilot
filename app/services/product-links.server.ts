@@ -10,6 +10,12 @@ import {
   type Side,
 } from "../domain/sides";
 import { linkBases } from "../domain/product-merge";
+import {
+  fieldsRead,
+  linkVariantBases,
+  liveVariantOf,
+  type VariantNode as FullVariantNode,
+} from "../domain/variant-merge";
 import type { StockRead } from "../domain/stock-sync";
 import { SyncError } from "../domain/sync";
 import {
@@ -331,6 +337,19 @@ export async function linkVariants(
           "A variant of this product is already linked through another product.",
           409,
         );
+    // Variant bases by the manual link's rule, in each store's own form (package 5).
+    const nodes = {
+      A: variants.A as unknown as FullVariantNode,
+      B: variants.B as unknown as FullVariantNode,
+    };
+    const carried = fieldsRead(nodes.A).filter((field) =>
+      fieldsRead(nodes.B).includes(field),
+    );
+    const bases = linkVariantBases(
+      { A: liveVariantOf(nodes.A), B: liveVariantOf(nodes.B) },
+      winner,
+      carried,
+    );
     const columns = {
       workspaceId,
       sourceShopDomain: pair.sourceShop,
@@ -342,6 +361,8 @@ export async function linkVariants(
       productMappingId: link.id,
       state: "ACTIVE",
       verifiedAt: now,
+      baseA: bases.base.A as Prisma.InputJsonObject,
+      baseB: bases.base.B as Prisma.InputJsonObject,
     };
     // A row in pair orientation holding either variant blocks this row's unique
     // indexes (VariantMapping_source_target_unique, VariantMapping_target_source_unique).
@@ -395,6 +416,21 @@ export async function linkVariants(
       });
     } else row = await tx.variantMapping.create({ data: columns });
     rows.push(row.id);
+    for (const overwrite of bases.overwrites)
+      await tx.syncConflict.create({
+        data: {
+          workspaceId,
+          code: "AUTO_OVERWRITE",
+          status: "RESOLVED",
+          resolvedAt: now,
+          resolution: "OWNER_LINK",
+          resourceId: link.id,
+          field: overwrite.field,
+          sourceValue: JSON.parse(JSON.stringify(overwrite.A ?? null)),
+          targetValue: JSON.parse(JSON.stringify(overwrite.B ?? null)),
+          details: { link: link.id, variant: row.id, winner, landed: null },
+        },
+      });
     if (
       !variants.A.inventoryItem?.tracked ||
       !variants.B.inventoryItem?.tracked

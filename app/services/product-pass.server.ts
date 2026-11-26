@@ -62,6 +62,7 @@ import {
   jobHandlers,
   stopBeforeWrite,
 } from "./sync-engine.server";
+import { variantSession } from "./variant-pass.server";
 
 type Tx = Prisma.TransactionClient;
 const SIDES = ["A", "B"] as const;
@@ -1751,8 +1752,13 @@ async function runPass(
     if (firstRead !== "ok") return STOPPED;
     await renew();
     for (const intent of intents) resolveIntent(state, intent);
+    // ---- Variants (package 5, variant-pass.server.ts): read with the product ----
+    const variants = variantSession(state);
     // The echo path: nothing differs from the base, so nothing is read or written more.
-    if (!first.some((side) => differsFromBase(state, side))) {
+    if (
+      !first.some((side) => differsFromBase(state, side)) &&
+      !(await variants.differs(first))
+    ) {
       await finish(state);
       return;
     }
@@ -1765,6 +1771,9 @@ async function runPass(
     }
     if (!state.reads.A || !state.reads.B) return;
     const planned = plan(state);
+    // ---- Variants (package 5): new variants and variant fields come first (5.4) ----
+    const added = await variants.before();
+    if (added !== "ok") return added === STOPPED ? STOPPED : undefined;
     for (const to of SIDES) {
       const work = planned[to];
       const mutations: Mutation[] = [];
@@ -1789,6 +1798,9 @@ async function runPass(
         if (link?.state !== "ACTIVE") return;
       }
     }
+    // ---- Variants (package 5): removals last, then the structure compare ----
+    const removed = await variants.after();
+    if (removed !== "ok") return removed === STOPPED ? STOPPED : undefined;
     if (state.wouldWrite.length) {
       await stopBeforeWrite(
         ctx.job,
@@ -1811,3 +1823,12 @@ async function runPass(
 jobHandlers.PRODUCT_PASS = runPass;
 
 export { runPass };
+
+/** The pass's own steps, for the variant step (package 5) to run its mutations under. */
+export const passInternals = {
+  fence,
+  Fenced,
+  ownerActive,
+  reschedule,
+  endWith,
+};

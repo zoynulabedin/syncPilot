@@ -123,14 +123,46 @@ describe("scripts/devstore-contract.ts", () => {
             },
           };
         }
-        // T14 (package 7): the test product's media, and nodes after its delete.
-        if (document.includes("query SyncPilotProductMedia"))
-          return { product: { media: { nodes: [] } } };
+        // T14 (package 7): nodes after its delete. T14 and T7R share the media read: one
+        // image with no URL, which T7R checks the rewrite leaves in place.
         if (document.includes("query SyncPilotProductExists"))
           return {
             shop: { myshopifyDomain: shop },
             nodes: [deleted ? null : { id: "x" }],
           };
+        // T7R: the rewrite keeps the variants it names by id and replaces the rest.
+        if (document.includes("query SyncPilotProductVariants")) {
+          variantList ??= ["Deny", "Continue"].map((value, index) => ({
+            id: `gid://shopify/ProductVariant/${product}${index}`,
+            selectedOptions: [{ name: "Policy", value }],
+            inventoryItem: { id: `gid://shopify/InventoryItem/${product}${index}` },
+          }));
+          return {
+            product: { id: variables.id, variants: { nodes: variantList } },
+          };
+        }
+        if (document.includes("query SyncPilotProductMedia"))
+          return {
+            product: { id: variables.id, media: { nodes: [{ id: "gid://shopify/MediaImage/1" }] } },
+          };
+        if (document.includes("mutation SyncPilotStructureRewrite")) {
+          expect(variables.input).not.toHaveProperty("files");
+          const input = variables.input as {
+            variants: { id?: string; optionValues: { optionName: string; name: string }[] }[];
+          };
+          variantList = input.variants.map((variant, index) => ({
+            id: variant.id ?? `gid://shopify/ProductVariant/new${index}`,
+            selectedOptions: variant.optionValues.map((o) => ({ name: o.optionName, value: o.name })),
+            inventoryItem: {
+              id:
+                variantList!.find((v) => v.id === variant.id)?.inventoryItem.id ??
+                `gid://shopify/InventoryItem/new${index}`,
+            },
+          }));
+          return {
+            productSet: { product: { variants: { nodes: variantList } }, userErrors: [] },
+          };
+        }
         // T8 and T13 on the test product's fields: a store that keeps what it is sent.
         if (document.includes("query SyncPilotProductCore"))
           return { product: structuredClone(fields) };
@@ -151,6 +183,13 @@ describe("scripts/devstore-contract.ts", () => {
     );
     let tick = 0;
     let deleted = false;
+    let variantList:
+      | {
+          id: string;
+          selectedOptions: { name: string; value: string }[];
+          inventoryItem: { id: string };
+        }[]
+      | undefined;
     const fields = {
       id: "gid://shopify/Product/1",
       tags: [] as string[],
@@ -166,6 +205,7 @@ describe("scripts/devstore-contract.ts", () => {
       "T3",
       "T4",
       "T5",
+      "T7R",
       "T8",
       "T11",
       "T12",
@@ -177,6 +217,11 @@ describe("scripts/devstore-contract.ts", () => {
     ]);
     const byCase = Object.fromEntries(report.results.map((r) => [r.case, r]));
     expect(byCase.T1.status).toBe("PASS");
+    // T7's rewrite part: the matched variants kept their ids, items and stock.
+    expect(byCase.T7R).toMatchObject({
+      status: "PASS",
+      details: { variantAdded: true, variantRemoved: true, idsAndItemsKept: true },
+    });
     for (const name of ["T3", "T11", "T18"])
       expect(byCase[name].status).toBe("SKIPPED");
     for (const name of ["T2", "T4", "T5", "T8", "T12", "T13", "T14", "T16"])

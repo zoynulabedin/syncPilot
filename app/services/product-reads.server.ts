@@ -11,6 +11,7 @@ import {
   type ProductNode,
 } from "../domain/product-merge";
 import { SyncError } from "../domain/sync";
+import type { ProductOption } from "../domain/variant-merge";
 import { shopifyRequest } from "./shopify-client.server";
 
 /**
@@ -26,6 +27,8 @@ export type LiveProduct = {
   fields: ProductFields;
   tags: string[];
   updatedAt: string | null;
+  /** Options with their values, for the structure compare (package 5). */
+  options?: ProductOption[];
 };
 
 /** The shop answered for a different store than the one asked. */
@@ -81,7 +84,7 @@ export async function readProductCore(
 /** A product node, from a read or a mutation response, as a LiveProduct. */
 export function liveProductOf(
   shop: string,
-  node: ProductNode & { tags?: string[] | null },
+  node: ProductNode & { tags?: string[] | null; options?: ProductOption[] | null },
 ): LiveProduct {
   return {
     gid: node.id,
@@ -89,6 +92,7 @@ export function liveProductOf(
     fields: productFieldsOf(node),
     tags: [...(node.tags ?? [])],
     updatedAt: node.updatedAt ?? null,
+    ...(node.options ? { options: node.options } : {}),
   };
 }
 

@@ -167,3 +167,81 @@ export const PRODUCT_DELETE_MUTATION = `#graphql
     }
   }
 `;
+
+// ---- Variants (package 5), verbatim from Appendix A ----
+
+/** Changed variant fields only, all or nothing; sku, tracked, requiresShipping and weight through inventoryItem. */
+export const VARIANTS_UPDATE_MUTATION = `#graphql
+  mutation SyncPilotVariantsUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+    productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) {
+      product { id updatedAt }
+      productVariants {
+        id
+        sku
+        price
+        compareAtPrice
+        taxable
+        inventoryPolicy
+        updatedAt
+        barcodes(first: 5) { nodes { value type } }
+        selectedOptions { name value optionValue { id } }
+        inventoryItem { id tracked requiresShipping measurement { weight { value unit } } }
+      }
+      userErrors { code field message }
+    }
+  }
+`;
+
+/** A variant a person added in the other store: option values by name, tracked explicit, no quantities. */
+export const VARIANTS_CREATE_MUTATION = `#graphql
+  mutation SyncPilotVariantsCreate($productId: ID!, $variants: [ProductVariantsBulkInput!]!, $strategy: ProductVariantsBulkCreateStrategy) {
+    productVariantsBulkCreate(productId: $productId, variants: $variants, strategy: $strategy) {
+      product { id updatedAt }
+      productVariants {
+        id
+        sku
+        price
+        compareAtPrice
+        taxable
+        inventoryPolicy
+        updatedAt
+        barcodes(first: 5) { nodes { value type } }
+        selectedOptions { name value optionValue { id } }
+        inventoryItem { id tracked requiresShipping measurement { weight { value unit } } }
+      }
+      userErrors { code field message }
+    }
+  }
+`;
+
+/** A variant removal, under the guard, the delete switch and the direction's approval. */
+export const VARIANTS_DELETE_MUTATION = `#graphql
+  mutation SyncPilotVariantsDelete($productId: ID!, $variantsIds: [ID!]!) {
+    productVariantsBulkDelete(productId: $productId, variantsIds: $variantsIds) {
+      product { id updatedAt }
+      userErrors { code field message }
+    }
+  }
+`;
+
+/**
+ * "Use store A's" or "Use store B's" only (5.4 Structure). Its own name, so WRITE_GATES
+ * gives it the delete gate: the list removes any variant it omits.
+ */
+export const STRUCTURE_REWRITE_MUTATION = `#graphql
+  mutation SyncPilotStructureRewrite($input: ProductSetInput!, $identifier: ProductSetIdentifiers!, $synchronous: Boolean!, $variantsFirst: Int!) {
+    productSet(input: $input, identifier: $identifier, synchronous: $synchronous) {
+      product {
+        id
+        updatedAt
+        options { id name position optionValues { id name hasVariants } }
+        variants(first: $variantsFirst) {
+          nodes { id sku position updatedAt selectedOptions { name value optionValue { id } } inventoryItem { id tracked } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+      productSetOperation { id status userErrors { code field message } }
+      userErrors { code field message }
+    }
+  }
+`;
