@@ -33,8 +33,36 @@ export type FakeProduct = {
   categoryId: string | null;
   updatedAt: number;
   stock: number;
-  variants: { id: string; size: string; item: string }[];
+  variants: {
+    id: string;
+    size: string;
+    item: string;
+    /** Package 6: the variant's image, and its own updatedAt. */
+    media?: string | null;
+    updatedAt?: number;
+  }[];
+  /** Package 6: the product's media in position order (tests/integration/images). */
+  media?: FakeMedia[];
 };
+/** One media node of a fake product (package 6). */
+export type FakeMedia = {
+  id: string;
+  alt: string;
+  type: string;
+  status: string;
+  createdAt: number;
+  readyAt: number;
+  width: number;
+  height: number;
+  fileSize: number;
+  url: string;
+  error?: string;
+};
+/** Answers a call before the product fake does, or returns undefined (package 6). */
+export type FakeExtension = (
+  call: Call,
+  store: Map<string, FakeProduct>,
+) => unknown | Promise<unknown>;
 export type Call = {
   shop: string;
   operation: string;
@@ -66,6 +94,8 @@ export class FakeShopify {
   takenHandles = new Set<string>();
   answerAs = new Map<string, string>();
   echo = true;
+  /** Package 6: answers for the media operations, installed by the image suites. */
+  extensions: FakeExtension[] = [];
   private echoes: FakeProduct[] = [];
   /** Called before each call is answered; may change the stores or the database. */
   before?: (call: Call) => void | Promise<void>;
@@ -175,6 +205,9 @@ export class FakeShopify {
           product.seoTitle,
           product.seoDescription,
           product.categoryId,
+          // Package 6: media ids and alt, and each variant's image, as the real hash.
+          (product.media ?? []).map((media) => [media.id, media.alt]),
+          product.variants.map((variant) => variant.media ?? null),
         ]),
       )
       .digest("hex")
@@ -231,6 +264,10 @@ export class FakeShopify {
     await this.before?.(call);
     const store = this.stores.get(shop) ?? new Map<string, FakeProduct>();
     const answeredFor = this.answerAs.get(shop) ?? shop;
+    for (const extension of this.extensions) {
+      const answer = await extension(call, store);
+      if (answer !== undefined) return answer;
+    }
     if (DELETE_MUTATIONS.has(operation))
       throw new Error(`A delete was sent: ${operation}`);
     if (MUTATIONS.has(operation)) {

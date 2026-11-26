@@ -17,7 +17,8 @@ import {
   PRODUCT_VARIANTS_QUERY,
   RESOURCES_QUERY,
 } from "../domain/sync-operations";
-import { readMediaOrder, readProductCore } from "./product-reads.server";
+import { imageOrder, linkImages, readImages, variantMediaOf } from "./image-pass.server";
+import { readProductCore } from "./product-reads.server";
 import { shopifyRequest } from "./shopify-client.server";
 import {
   liveKeysOf,
@@ -437,13 +438,14 @@ export async function linkVariants(
   return { variants: rows.length, keys };
 }
 
-/** One side's product as the link transaction reads it: fields, tags and media order. */
+/** One side's product as the link transaction reads it: fields, tags, media and media order. */
 async function readLinkedProduct(shop: string, gid: string) {
-  const [core, mediaOrder] = await Promise.all([
+  // Package 6: the whole media list, for image pairing by stamp; the order is its images.
+  const [core, media] = await Promise.all([
     readProductCore(shop, gid),
-    readMediaOrder(shop, gid),
+    readImages(shop, gid),
   ]);
-  return core && mediaOrder ? { ...core, mediaOrder } : null;
+  return core && media ? { ...core, media, mediaOrder: imageOrder(media) } : null;
 }
 
 /** Reads for a manual product link, all before the transaction. */
@@ -483,6 +485,11 @@ export async function readProductLink(
     levels,
     locations,
     products: { A: productA!, B: productB! },
+    // Package 6: each variant's image, for its mediaLinkId bases.
+    variantMedia: {
+      A: a!.map((variant) => ({ id: variant.id, media: variantMediaOf(variant) })),
+      B: b!.map((variant) => ({ id: variant.id, media: variantMediaOf(variant) })),
+    },
   };
 }
 
@@ -616,7 +623,23 @@ export async function linkProduct(
     },
     now,
   );
-  return { link, ...result, overwritten: sides.fields };
+  // Package 6: images pair by content stamp (image-pass.server.ts).
+  const images = await linkImages(
+    tx,
+    {
+      workspaceId: input.workspaceId,
+      pair: input.pair,
+      link,
+      winner: input.winner,
+      media: {
+        A: input.reads.products.A.media,
+        B: input.reads.products.B.media,
+      },
+      variants: input.reads.variantMedia,
+    },
+    now,
+  );
+  return { link, ...result, overwritten: sides.fields, images: images.images };
 }
 
 /** The live link holding both products, for a manual variant row. */

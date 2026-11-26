@@ -229,7 +229,8 @@ describe("product pass operations", () => {
     const documents = Object.values(operations as Record<string, unknown>).filter(
       (value): value is string => typeof value === "string",
     );
-    expect(documents).toHaveLength(8);
+    // Package 3's eight, and package 6's eight image documents.
+    expect(documents).toHaveLength(16);
     for (const document of documents) {
       const parsed = graphqlOperations(document);
       expect(parsed).toHaveLength(1);

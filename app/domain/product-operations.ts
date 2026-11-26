@@ -132,3 +132,90 @@ export const TAGS_REMOVE_MUTATION = `#graphql
     }
   }
 `;
+
+// ---- Images (package 6), verbatim from Appendix A ----
+
+/**
+ * Images by id: status, errors, stamp and URL. Package 4 lists it too, for MEDIA_FOLLOWUP
+ * after a copy; one constant serves both.
+ */
+export const MEDIA_STATUS_QUERY = `#graphql
+  query SyncPilotMediaStatus($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      id
+      ... on MediaImage {
+        alt
+        status
+        fileStatus
+        mediaErrors { code details message }
+        fileErrors { code details message }
+        image { url width height }
+        originalSource { fileSize }
+      }
+    }
+  }
+`;
+
+/** productReorderMedia returns only a job; a pass skips the media order compare on that side until done. */
+export const JOB_STATUS_QUERY = `#graphql
+  query SyncPilotJobStatus($id: ID!) {
+    job(id: $id) { id done }
+  }
+`;
+
+/** Alt text, removal from a product (referencesToRemove) and a replaced file (originalSource). */
+export const FILE_REFERENCES_MUTATION = `#graphql
+  mutation SyncPilotFileReferences($files: [FileUpdateInput!]!) {
+    fileUpdate(files: $files) {
+      files { id fileStatus alt }
+      userErrors { code field message }
+    }
+  }
+`;
+
+/** Only for a FAILED image the app added (INVALID_FAILED_MEDIA_STATE, 5.4). */
+export const FILE_DELETE_MUTATION = `#graphql
+  mutation SyncPilotFileDelete($fileIds: [ID!]!) {
+    fileDelete(fileIds: $fileIds) {
+      deletedFileIds
+      userErrors { code field message }
+    }
+  }
+`;
+
+export const REORDER_MEDIA_MUTATION = `#graphql
+  mutation SyncPilotReorderMedia($id: ID!, $moves: [MoveInput!]!) {
+    productReorderMedia(id: $id, moves: $moves) {
+      job { id done }
+      mediaUserErrors { code field message }
+    }
+  }
+`;
+
+export const VARIANT_MEDIA_ATTACH_MUTATION = `#graphql
+  mutation SyncPilotVariantMediaAttach($productId: ID!, $variantMedia: [ProductVariantAppendMediaInput!]!) {
+    productVariantAppendMedia(productId: $productId, variantMedia: $variantMedia) {
+      productVariants { id }
+      userErrors { code field message }
+    }
+  }
+`;
+
+export const VARIANT_MEDIA_DETACH_MUTATION = `#graphql
+  mutation SyncPilotVariantMediaDetach($productId: ID!, $variantMedia: [ProductVariantDetachMediaInput!]!) {
+    productVariantDetachMedia(productId: $productId, variantMedia: $variantMedia) {
+      productVariants { id }
+      userErrors { code field message }
+    }
+  }
+`;
+
+/** The fallback on IMAGE_DOWNLOAD_FAILURE: bytes fetched from Shopify's CDN, uploaded here. */
+export const STAGED_UPLOAD_MUTATION = `#graphql
+  mutation SyncPilotStagedUpload($input: [StagedUploadInput!]!) {
+    stagedUploadsCreate(input: $input) {
+      stagedTargets { url resourceUrl parameters { name value } }
+      userErrors { field message }
+    }
+  }
+`;

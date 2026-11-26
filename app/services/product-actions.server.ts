@@ -306,7 +306,13 @@ export async function productManualWork(
 }
 
 /** Edits and statuses this package writes; the kinds of later packages join them there. */
-const EDIT_KINDS = ["CHANGED_FIELDS", "STATUS_AWAY", "AUTO_OVERWRITES"] as const;
+const EDIT_KINDS = [
+  "CHANGED_FIELDS",
+  "STATUS_AWAY",
+  "AUTO_OVERWRITES",
+  // Package 6: Undo adds the held images back where they were removed.
+  "IMAGE_REMOVALS",
+] as const;
 type EditKind = (typeof EDIT_KINDS)[number];
 /** A wiped store, or one that answered for another, stops everything from its side. */
 const STOP_KINDS = ["WIPED", "SHOP_MISMATCH"] as const;

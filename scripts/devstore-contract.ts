@@ -1,7 +1,8 @@
 /**
  * Contract tests on a development store (WPAS-v2 section 14, stage 4), the stock cases
  * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18;
- * and package 3's product field cases T8 and T13. Later packages add their cases here.
+ * package 3's product field cases T8 and T13; and package 6's T9 (images, except its
+ * delete part). Later packages add their cases here.
  *
  * It refuses unless `shop.plan.partnerDevelopment` is true on the named shop, and uses
  * only the one product it creates. Writes go through shopifyRequest with the run's own
@@ -26,6 +27,7 @@ import {
   STOCK_READ_QUERY,
 } from "../app/domain/sync-operations";
 import { writeGates } from "../app/domain/write-gates";
+import { caseT9 } from "./lib/contract-images";
 import {
   caseT13,
   caseT8,
@@ -123,6 +125,7 @@ export const STOCK_CASES = [
   "T4",
   "T5",
   "T8",
+  "T9",
   "T11",
   "T12",
   "T13",
@@ -163,6 +166,8 @@ export type ContractDeps = {
   wait: (ms: number) => Promise<void>;
   now: () => Date;
   log: (line: string) => void;
+  /** Package 6 (T9): the staged upload's byte transfer; the global fetch when absent. */
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;
 };
 export type ContractOptions = {
   shop: string;
@@ -216,7 +221,7 @@ export async function runContract(
   deps: ContractDeps,
 ) {
   const { shop, request, log } = { shop: options.shop, ...deps };
-  await assertDevelopmentStore(shop, request);
+  const preflight = await assertDevelopmentStore(shop, request);
   const switches = writeGates();
   if (!switches.SYNC || !switches.INVENTORY)
     throw new ContractRefused(
@@ -267,6 +272,7 @@ export async function runContract(
         tools,
         deps,
         startedAt,
+        scopes: scopesOf(preflight),
       });
       results.push(result);
       log(`${name}: ${result.status}`);
@@ -475,7 +481,14 @@ type CaseContext = {
   tools: ReturnType<typeof stockTools>;
   deps: ContractDeps;
   startedAt: Date;
+  /** Package 6 (T9): the app's access scopes on the shop, from the preflight read. */
+  scopes: string[];
 };
+const scopesOf = (preflight: unknown) =>
+  (
+    (preflight as { currentAppInstallation?: { accessScopes?: { handle: string }[] } })
+      .currentAppInstallation?.accessScopes ?? []
+  ).map((scope) => scope.handle);
 
 /** Asks a person to do something in the admin; with no prompts, the case is skipped. */
 async function person(ctx: CaseContext, instruction: string) {
@@ -503,6 +516,56 @@ async function runCase(name: Case, ctx: CaseContext): Promise<Result> {
           : "RECORDED",
         details: { trips },
       };
+    }
+    case "T9": {
+      // Images, except the delete part (package 7). Records only: an error is its
+      // result, and the run goes on to the next case.
+      const result = await caseT9(
+        products,
+        ctx.product.id,
+        ctx.product.variants.map((v) => v.id),
+        {
+          fetch: deps.fetch ?? ((url, init) => fetch(url, init)),
+          wait: deps.wait,
+          now: deps.now,
+          scopes: ctx.scopes,
+          deliveries: async (since, ids) =>
+            (await deps.deliveries(ctx.shop, since, ids)).filter(
+              (row) => row.topic === "PRODUCTS_UPDATE",
+            ).length,
+          createWithFiles: async (input) =>
+            (
+              (await deps.request(
+                ctx.shop,
+                PRODUCT_SET_MUTATION,
+                { input, identifier: null, synchronous: true, variantsFirst: 10, mediaFirst: 10 },
+                { trigger: "owner" },
+              )) as {
+                productSet: {
+                  product: { id: string; variants: { nodes: { id: string }[] } } | null;
+                  userErrors: { code?: string | null; message: string }[];
+                };
+              }
+            ).productSet,
+        },
+      ).catch((error: unknown) => ({
+        status: "FAIL" as const,
+        report: {
+          error: error instanceof Error ? error.message : String(error),
+          created: [] as string[],
+        } as Record<string, unknown>,
+      }));
+      // The second draft product T9 made goes as the test product does.
+      for (const id of result.report.created as string[])
+        if (writeGates().DELETE)
+          await deps.request(
+            ctx.shop,
+            PRODUCT_DELETE_MUTATION,
+            { input: { id }, synchronous: true },
+            { trigger: "owner", kind: "delete" },
+          );
+        else deps.log(`Delete the draft T9 product ${id} by hand in ${ctx.shop}.`);
+      return { case: name, status: result.status, details: result.report };
     }
     case "T13": {
       // Which edits fire products/update and move updatedAt.
