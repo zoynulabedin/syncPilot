@@ -148,7 +148,17 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("the first copy's products", () 
         where: { linkId: link.id, operation: "PRODUCT_PASS", status: "SUCCEEDED" },
       }),
     ).toBeGreaterThan(0);
-    expect(fake.catalogCalls.filter((c) => c.operation === "SyncPilotProductFields")).toEqual([]);
+    // The only field writes are PRODUCT_PUBLISH giving each draft copy its status (5.2 h):
+    // nothing reaches the origin, and no handle is written.
+    expect(
+      fake.catalogCalls.filter((c) => {
+        const product = c.variables.product as Record<string, unknown> | undefined;
+        return (
+          c.operation === "SyncPilotProductFields" &&
+          (product?.id === hat.id || Object.keys(product ?? {}).join() !== "id,status")
+        );
+      }),
+    ).toEqual([]);
   });
 
   it("an unlinked product in the other store with the same SKU holds SKU_AMBIGUOUS; Copy anyway copies once and does not hold again", async () => {

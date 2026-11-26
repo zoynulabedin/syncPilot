@@ -41,7 +41,7 @@ import {
   type VariantNode,
 } from "../domain/first-copy";
 import { holdKey, readHolds } from "../domain/guard-limits";
-import { normalizeShop } from "../domain/guards";
+import { DomainError, normalizeShop } from "../domain/guards";
 import {
   jobKeys,
   jobTrigger,
@@ -50,6 +50,7 @@ import {
 } from "../domain/job-operations";
 import {
   PRODUCT_CORE_QUERY,
+  PRODUCT_FIELDS_MUTATION,
   PRODUCT_MEDIA_PAGE,
   PRODUCT_MEDIA_QUERY,
 } from "../domain/product-operations";
@@ -58,6 +59,7 @@ import {
   sameIgnoringWhitespace,
   PRODUCT_FIELD_NAMES,
   type ProductFields,
+  type ProductNode,
 } from "../domain/product-merge";
 import { jobMode } from "../domain/run-mode";
 import {
@@ -83,7 +85,12 @@ import {
 } from "./copy-publish.server";
 import { databaseNow } from "./database-clock.server";
 import { endJobWith, rescheduleJob } from "./job-steps.server";
-import { mappedLocations } from "./product-links.server";
+import {
+  linkProductSides,
+  linkVariants,
+  mappedLocations,
+  readProductLink,
+} from "./product-links.server";
 import { holdSide, lockAutomation } from "./product-guard.server";
 import { ShopMismatch, productGone } from "./product-reads.server";
 import { shopifyRequest } from "./shopify-client.server";
@@ -122,6 +129,8 @@ export const MEDIA_TIMEOUT_MS = 30 * MINUTE;
 const KEY_WINDOW_MS = 10 * MINUTE;
 const DEFER_MS = MINUTE;
 const LIVE_LINK_STATES = ["QUEUED", "COPYING"];
+/** Statuses a copy is created as a draft for, until PRODUCT_PUBLISH sets them (5.2 h). */
+const DRAFT_FIRST = ["ACTIVE", "UNLISTED"];
 
 /** Test-only crash points between the effects of a copy. Never set outside tests. */
 export const copyHooks: {
@@ -292,6 +301,8 @@ export const retiredOf = (link: ProductMapping) =>
     (gid): gid is string => typeof gid === "string",
   );
 const DELETING = new Set(["DELETE_WAIT", "DELETING"]);
+/** The states in which a link holding both GIDs links its products (5.1's SKU guard table). */
+const LINKED_STATES = ["ACTIVE", "DELETE_WAIT", "DELETING", "DELETE_HELD"];
 
 /**
  * The SKU guard (5.1): before any copy, the product's SKUs are looked for in the other
@@ -368,12 +379,17 @@ export async function skuGuard(input: {
       findings.push({ kind: "TWIN_DELETING", sku, linkId: link.id });
       return;
     }
-    // A link holding only this one GID (excluded, abandoned, held, or a copy not yet
-    // sent) links the product to nothing: for the guard it is unlinked. A copy under
-    // way is a claim, which the claim rule reads.
+    // Only an ACTIVE link or one in the delete flow, holding both GIDs, links the
+    // product (5.1's table). Any other (queued, held, excluded, abandoned, or stopped
+    // by hand with both GIDs) links it to nothing: for the guard it is unlinked. A copy
+    // under way is a claim, which the claim rule reads; a QUEUED link has none yet.
     const sides = link ? productSides(link, pair) : null;
-    const linked = !!sides?.A.productGid && !!sides?.B.productGid;
-    if (!linked && !(link && LIVE_LINK_STATES.includes(link.state)))
+    const linked =
+      !!link &&
+      LINKED_STATES.includes(link.state) &&
+      !!sides?.A.productGid &&
+      !!sides?.B.productGid;
+    if (!linked && !(link && link.state === "COPYING"))
       findings.push({ kind: "OTHER_UNLINKED", sku, gid });
   };
   for (let at = 0; at < skus.length; at += 20) {
@@ -432,13 +448,27 @@ export async function skuGuard(input: {
         : {}),
     },
   });
+  // Only a copying link claims: a claim Turn off, a dead letter or a hold left behind
+  // stands for no copy under way.
+  const copying = new Set(
+    (
+      await prisma.productMapping.findMany({
+        where: {
+          id: { in: [...new Set(claims.map((claim) => claim.productMappingId))] },
+          state: "COPYING",
+        },
+        select: { id: true },
+      })
+    ).map((link) => link.id),
+  );
   for (const claim of claims)
-    findings.push({
-      kind: "CLAIM",
-      sku: claim.sku,
-      linkId: claim.productMappingId,
-      from: claim.originShop === here ? "THIS" : "OTHER",
-    });
+    if (copying.has(claim.productMappingId))
+      findings.push({
+        kind: "CLAIM",
+        sku: claim.sku,
+        linkId: claim.productMappingId,
+        from: claim.originShop === here ? "THIS" : "OTHER",
+      });
   const dirty = await prisma.$queryRaw<{ gid: string }[]>`
     SELECT gid FROM "DirtyResource" WHERE "workspaceId" = ${input.workspaceId}
       AND "shopDomain" = ${there} AND kind = 'PRODUCT' AND "productMappingId" IS NULL
@@ -732,6 +762,17 @@ async function originGone(ctx: CopyContext, intent: WriteIntent | null) {
       true,
     );
   }
+  // Step e's wait holds here too: a create sent under 2 minutes ago can still land, and
+  // a look now would leave it a stray.
+  const now = await databaseNow();
+  const sentAt = ctx.link.copySentAt;
+  if (sentAt && now.getTime() - sentAt.getTime() < COPY_UNCERTAIN_MS)
+    return rescheduleJob(
+      ctx.job,
+      ctx.workerId,
+      sentAt.getTime() + COPY_UNCERTAIN_MS - now.getTime(),
+      "COPY_SENT_RECENTLY",
+    );
   const copy = await findCopy(ctx.toShop, ctx.link.linkKey);
   if (copy)
     return deleteHeld(ctx, {
@@ -836,6 +877,14 @@ async function stepD(ctx: CopyContext, read: OriginRead) {
             where: { id: link.id },
             data: { state: "HELD", holdReason: "NEW_PRODUCTS" },
           });
+          // Needs a look shows it; Retry failed releases it (5.2 step 7).
+          await openRow(tx, {
+            workspaceId: link.workspaceId,
+            code: "NEW_PRODUCTS",
+            resourceId: link.id,
+            jobId: ctx.job.id,
+            details: { link: link.id, side: ctx.from, count: started + 1, allowance },
+          });
           return { held: true as const, allowance };
         }
       }
@@ -882,6 +931,11 @@ async function stepD(ctx: CopyContext, read: OriginRead) {
       sendHandle: !ctx.payload.newHandle,
       markerType: markerTypeOf(ctx.automation, ctx.to),
     });
+    // Nothing goes on sale before PRODUCT_PUBLISH (5.2 h, T10): a channel that publishes
+    // new products by itself would show the copy before its stock lands. A copy of a
+    // product on sale is created as a draft, and PRODUCT_PUBLISH gives it the status.
+    if (DRAFT_FIRST.includes(String(request.input.status)))
+      request.input.status = "DRAFT";
     const intent = await tx.writeIntent.create({
       data: {
         productMappingId: link.id,
@@ -1335,6 +1389,9 @@ async function commitCopy(
   const sentFields: ProductFields = {
     ...record.fields,
     handle: typeof sent.input.handle === "string" ? sent.input.handle : null,
+    // A copy created as a draft has the draft as its base until PRODUCT_PUBLISH.
+    status:
+      typeof sent.input.status === "string" ? sent.input.status : record.fields.status,
   };
   if (input.response) {
     const node = input.response;
@@ -1948,10 +2005,13 @@ async function runPublish(
       titles.has(publication.title) &&
       !already.has(publication.id),
   );
-  if (!wanted.length)
+  const lift = () => liftDraft(job, workerId, { link, pair, automation, trigger });
+  if (!wanted.length) {
+    if ((await lift()) === STOPPED) return STOPPED;
     return endJobWith(job, workerId, originOn.length ? "PUBLISHED" : "NOT_ON_SALE", {
       origin: originOn.map((node) => node.publication.id),
     });
+  }
   const go = await prisma.$transaction(async (tx) => {
     const locked = await lockAutomation(tx, automation.id);
     if (!jobMode(locked, writeGates(), { trigger, writes: true }).writing)
@@ -1968,6 +2028,7 @@ async function runPublish(
     await stopBeforeWrite(job, workerId, { link: link.id, reason: go });
     return STOPPED;
   }
+  if (go === "UNCHOSEN" && (await lift()) === STOPPED) return STOPPED;
   if (go !== "GO") return endJobWith(job, workerId, go, {});
   const body = await shopifyRequest<{
     publishablePublish: { userErrors: { message: string }[] };
@@ -1992,12 +2053,142 @@ async function runPublish(
       }),
     },
   });
+  if ((await lift()) === STOPPED) return STOPPED;
   if (errors.length)
     return endJobWith(job, workerId, "PUBLISH_REFUSED", {
       errors: errors.map((e) => e.message),
     });
 }
 jobHandlers.PRODUCT_PUBLISH = runPublish;
+
+/**
+ * A copy of a product on sale was created as a draft (step d), so nothing was on sale
+ * before its stock landed. PRODUCT_PUBLISH now gives it the origin's status, as Every
+ * mutation does (5.4): the intent, the call, then the copy's base in a fenced
+ * transaction, so the next pass sees no change. Only a copy leaves the two bases apart
+ * like this: the draft on one side and the origin's status on the other.
+ */
+async function liftDraft(
+  job: SyncJob,
+  workerId: string,
+  input: {
+    link: ProductMapping;
+    pair: StorePair;
+    automation: PairAutomation;
+    trigger: JobTrigger;
+  },
+): Promise<typeof STOPPED | null> {
+  const { link, pair, trigger } = input;
+  const rows = await prisma.linkSide.findMany({ where: { productMappingId: link.id } });
+  const statusOf = (side: Side) =>
+    asObject(rows.find((row) => row.side === side)?.base).status;
+  const draft = (["A", "B"] as const).find(
+    (side) =>
+      statusOf(side) === "DRAFT" &&
+      typeof statusOf(otherSide(side)) === "string" &&
+      statusOf(otherSide(side)) !== "DRAFT",
+  );
+  const row = rows.find((side) => side.side === draft);
+  const gid = draft ? productSides(link, pair)[draft].productGid : null;
+  if (!draft || !row || !gid) return null;
+  const status = statusOf(otherSide(draft)) as string;
+  const shop = shopOfSide(pair, draft);
+  const intent = await prisma.$transaction(async (tx) => {
+    const locked = await lockAutomation(tx, input.automation.id);
+    if (!jobMode(locked, writeGates(), { trigger, writes: true }).writing)
+      return "WOULD_WRITE" as const;
+    if (!(await ownerActive(tx, locked, pair))) return "OWNER_INACTIVE" as const;
+    const current = await tx.productMapping.findUnique({ where: { id: link.id } });
+    if (current?.state !== "ACTIVE") return null;
+    return tx.writeIntent.create({
+      data: {
+        productMappingId: link.id,
+        side: draft,
+        shopDomain: shop,
+        kind: "FIELDS",
+        sent: json({ fields: { status } }),
+        previousBase: json({ fields: { status: "DRAFT" }, other: { status } }),
+        jobId: job.id,
+      },
+    });
+  });
+  if (intent === "WOULD_WRITE" || intent === "OWNER_INACTIVE") {
+    await stopBeforeWrite(job, workerId, { link: link.id, reason: intent });
+    return STOPPED;
+  }
+  if (!intent) return null;
+  type Answer = {
+    productUpdate: {
+      product: ProductNode | null;
+      userErrors: { field?: string[] | null; message: string }[];
+    };
+  };
+  let body: Answer;
+  try {
+    body = await shopifyRequest<Answer>(
+      shop,
+      PRODUCT_FIELDS_MUTATION,
+      { product: { id: gid, status } },
+      { trigger: trigger.trigger },
+    );
+  } catch (error) {
+    // An unknown outcome retries, the intent PENDING: setting the status again is safe.
+    if (error instanceof SyncError && error.uncertain)
+      throw new SyncError(error.code, error.message, true, false);
+    throw error;
+  }
+  const node = body.productUpdate?.product;
+  const refused = body.productUpdate?.userErrors ?? [];
+  await prisma.$transaction(async (tx) => {
+    const now = await databaseNow(tx);
+    if (!node || node.id !== gid || refused.length) {
+      await tx.writeIntent.update({
+        where: { id: intent.id },
+        data: { status: "NOT_APPLIED", resolvedAt: now },
+      });
+      return;
+    }
+    const written = productFieldsOf(node).status;
+    const { count } = await tx.linkSide.updateMany({
+      where: { id: row.id, baseVersion: row.baseVersion },
+      data: {
+        base: json({ ...asObject(row.base), status: written }),
+        baseVersion: { increment: 1 },
+        ...(node.updatedAt ? { lastWriteUpdatedAt: new Date(node.updatedAt) } : {}),
+      },
+    });
+    // Another job moved the base meanwhile: the intent stays PENDING, and the next pass
+    // resolves it from a read (5.4).
+    if (!count) return;
+    await tx.writeIntent.update({
+      where: { id: intent.id },
+      data: { status: "APPLIED", resolvedAt: now },
+    });
+    await tx.auditEvent.create({
+      data: {
+        actor: "system:copy",
+        shopDomain: shop,
+        workspaceId: link.workspaceId,
+        action: "SYNC_RESOURCE_APPLIED",
+        resourceType: "ProductMapping",
+        resourceId: link.id,
+        details: json({
+          side: draft,
+          fields: { status: { before: "DRAFT", after: written } },
+        }),
+      },
+    });
+  });
+  // A refused status stays a draft, and Recent errors shows the job.
+  if (!node || node.id !== gid || refused.length)
+    throw new SyncError(
+      "STATUS_REFUSED",
+      refused.map((error) => error.message).join("; ").slice(0, 500) ||
+        "Shopify did not set the copy's status.",
+      false,
+    );
+  return null;
+}
 
 // ---- MEDIA_FOLLOWUP (5.2 i) ----
 
@@ -2134,7 +2325,7 @@ jobHandlers.MEDIA_FOLLOWUP = runMediaFollowup;
 // ---- FIRST_COPY_FEED (5.2 step 5) ----
 
 type FeedCursor = {
-  phase: "snapshots" | "turnedOff" | "trial";
+  phase: "relink" | "snapshots" | "turnedOff" | "trial";
   after: string | null;
 };
 const cursorOf = (counts: unknown): FeedCursor => {
@@ -2142,7 +2333,9 @@ const cursorOf = (counts: unknown): FeedCursor => {
   const phase = cursor.phase;
   return {
     phase:
-      phase === "turnedOff" || phase === "trial" ? phase : "snapshots",
+      phase === "relink" || phase === "turnedOff" || phase === "trial"
+        ? phase
+        : "snapshots",
     after: typeof cursor.after === "string" ? cursor.after : null,
   };
 };
@@ -2181,8 +2374,170 @@ export async function queueCopy(
   });
 }
 
+/** A page of the rows Turn off left that this run has not reused yet, after a cursor. */
+const turnedOffPage = (
+  db: Tx | typeof prisma,
+  run: FirstCopyRun,
+  pair: StorePair,
+  after: string | null,
+  take: number,
+) =>
+  db.productMapping.findMany({
+    where: {
+      workspaceId: run.workspaceId,
+      sourceShopDomain: { in: [pair.sourceShop, pair.targetShop] },
+      targetShopDomain: { in: [pair.sourceShop, pair.targetShop] },
+      OR: [{ firstCopyRunId: null }, { firstCopyRunId: { not: run.id } }],
+      holdReason: "TURNED_OFF",
+      state: { in: ["UNLINKED", "ABANDONED"] },
+      ...(after ? { id: { gt: after } } : {}),
+    },
+    orderBy: { id: "asc" },
+    take,
+  });
+
 /**
- * FIRST_COPY_FEED: pages the origin's snapshots and gives each product one link before
+ * The rows Start links again with the link transaction (5.1, 5.2 step 2): a link made
+ * by hand before the upgrade (ACTIVE with no LinkSide), and an UNLINKED row Turn off
+ * left, each holding both GIDs.
+ */
+function relinkWhere(run: FirstCopyRun, pair: StorePair): Prisma.ProductMappingWhereInput {
+  const shops = [pair.sourceShop, pair.targetShop];
+  return {
+    workspaceId: run.workspaceId,
+    sourceShopDomain: { in: shops },
+    targetShopDomain: { in: shops },
+    sourceProductGid: { not: null },
+    targetProductGid: { not: null },
+    OR: [
+      { state: "UNLINKED", holdReason: "TURNED_OFF" },
+      { state: "ACTIVE", linkSides: { none: {} } },
+    ],
+  };
+}
+
+type Relinked = "LINKED" | "GONE" | "REFUSED" | "STALE";
+/**
+ * The link transaction on one such row, its two products read live first with each
+ * store's own token, the run's origin the winner (Start's default). GONE when either
+ * product no longer exists: the row is then copied again, or left. A variant another
+ * live link holds refuses it, and Needs a look shows it.
+ */
+async function relinkRow(
+  run: FirstCopyRun,
+  pair: StorePair,
+  automation: PairAutomation,
+  origin: Side,
+  link: ProductMapping,
+): Promise<Relinked> {
+  const sides = productSides(link, pair);
+  const gids = { A: sides.A.productGid, B: sides.B.productGid };
+  if (!gids.A || !gids.B) return "GONE";
+  let reads: Awaited<ReturnType<typeof readProductLink>>;
+  try {
+    reads = await readProductLink(
+      pair,
+      run.workspaceId,
+      { A: gids.A, B: gids.B },
+      origin,
+      prisma,
+    );
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "PRODUCT_NOT_FOUND")
+      return "GONE";
+    throw error;
+  }
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const locked = await lockAutomation(tx, automation.id);
+        await tx.$queryRaw`SELECT id FROM "ProductMapping" WHERE id = ${link.id} FOR UPDATE`;
+        const current = await tx.productMapping.findFirst({
+          where: { id: link.id, ...relinkWhere(run, pair) },
+        });
+        const live = await tx.firstCopyRun.findUnique({ where: { id: run.id } });
+        const held = current ? productSides(current, pair) : null;
+        if (
+          locked.status === "OFF" ||
+          live?.status !== "RUNNING" ||
+          held?.A.productGid !== gids.A ||
+          held?.B.productGid !== gids.B
+        )
+          return "STALE" as const;
+        const now = await databaseNow(tx);
+        const row = await tx.productMapping.update({
+          where: { id: link.id },
+          data: { state: "ACTIVE", holdReason: null },
+        });
+        await linkProductSides(
+          tx,
+          { workspaceId: run.workspaceId, pair, link: row, winner: origin, products: reads.products },
+          now,
+        );
+        await linkVariants(
+          tx,
+          {
+            workspaceId: run.workspaceId,
+            pair,
+            link: row,
+            winner: origin,
+            pairs: reads.pairs,
+            levels: reads.levels,
+            locationsRead: reads.locations,
+          },
+          now,
+        );
+        return "LINKED" as const;
+      },
+      { timeout: 30_000 },
+    );
+  } catch (error) {
+    if (!(error instanceof DomainError && error.code === "MAPPING_COLLISION"))
+      throw error;
+    await prisma.$transaction((tx) =>
+      openRow(tx, {
+        workspaceId: run.workspaceId,
+        code: "MAPPING_COLLISION",
+        resourceId: link.id,
+        details: { link: link.id, message: error.message },
+      }),
+    );
+    return "REFUSED";
+  }
+}
+
+/**
+ * The feed's first phase: every row Start links again (`relinkWhere`) that Start itself
+ * did not, a page at a time, so the preview's sample of 100 caps nothing. A row whose
+ * product is gone is left to the turnedOff phase, which copies it again.
+ */
+async function relinkStep(
+  run: FirstCopyRun,
+  pair: StorePair,
+  automation: PairAutomation,
+  origin: Side,
+  cursor: FeedCursor,
+): Promise<{ queued: number; next: FeedCursor }> {
+  const rows = await prisma.productMapping.findMany({
+    where: {
+      ...relinkWhere(run, pair),
+      ...(cursor.after ? { id: { gt: cursor.after } } : {}),
+    },
+    orderBy: { id: "asc" },
+    take: FEED_QUEUE,
+  });
+  for (const link of rows) await relinkRow(run, pair, automation, origin, link);
+  const next: FeedCursor =
+    rows.length < FEED_QUEUE
+      ? { phase: "snapshots", after: null }
+      : { phase: "relink", after: rows[rows.length - 1].id };
+  await prisma.$executeRaw`UPDATE "FirstCopyRun" SET counts = counts || ${JSON.stringify({ cursor: next })}::jsonb WHERE id = ${run.id}`;
+  return { queued: 0, next };
+}
+
+/**
+ * FIRST_COPY_FEED: links again the rows Start did not (the relink phase), pages the
+ * origin's snapshots and gives each product one link before
  * any write, then walks the rows Turn off left and, on a second Start, the EXCLUDED
  * (TRIAL) links. It keeps at most 10 copies queued in lane 2, waits while the target
  * receives over 800 catalog deliveries a minute, keeps its cursor in
@@ -2241,6 +2596,9 @@ async function runFeed(
     room -= step.queued;
     await renew();
     if (step.next) {
+      // A relink page reads both stores live and queues nothing: other jobs run between.
+      if (step.next.phase === "relink")
+        return rescheduleJob(job, workerId, 0, "FEED_RELINKING");
       cursor = step.next;
       continue;
     }
@@ -2265,7 +2623,15 @@ async function feedStep(
   room: number,
   trigger: JobTrigger,
 ): Promise<{ queued: number; next: FeedCursor | null }> {
-  // Reads a reused UNLINKED row needs (is its copy gone?) happen before the transaction.
+  if (cursor.phase === "relink")
+    return relinkStep(run, pair, automation, origin, cursor);
+  // Reads a reused UNLINKED row needs (are both its products still there?) happen
+  // before the transaction; one whose two products exist is linked again right there.
+  const verdicts = new Map<string, Relinked>();
+  if (cursor.phase === "turnedOff")
+    for (const link of await turnedOffPage(prisma, run, pair, cursor.after, room + 1))
+      if (link.state === "UNLINKED")
+        verdicts.set(link.id, await relinkRow(run, pair, automation, origin, link));
   return prisma.$transaction(
     async (tx) => {
       const now = await databaseNow(tx);
@@ -2400,26 +2766,30 @@ async function feedStep(
         return { queued, next };
       }
       if (cursor.phase === "turnedOff") {
-        const rows = await tx.productMapping.findMany({
-          where: {
-            ...scope,
-            ...notThisRun,
-            holdReason: "TURNED_OFF",
-            state: { in: ["UNLINKED", "ABANDONED"] },
-          },
-          orderBy: { id: "asc" },
-          take: room + 1,
-        });
+        const rows = await turnedOffPage(tx, run, pair, cursor.after, room + 1);
+        let stopped = false;
         for (const link of rows) {
-          if (queued >= room) break;
+          if (queued >= room) {
+            stopped = true;
+            break;
+          }
           const sides = productSides(link, pair);
           if (link.state === "ABANDONED") {
             const from: Side = sides.A.productGid ? "A" : "B";
             await reuse(link, (link.originSide as Side | null) ?? from);
+            after = link.id;
             continue;
           }
-          // Start links again every UNLINKED row whose two products both still exist
-          // (5.2 step 2), so one still here lost its copy: its GID moves to retiredGids.
+          // Read live before this transaction: a row whose two products both still exist
+          // was linked again (5.2 step 2), never copied. Only one whose product is gone is
+          // copied again, the old copy's GID moved to retiredGids.
+          const verdict = verdicts.get(link.id);
+          if (!verdict) {
+            stopped = true;
+            break;
+          }
+          after = link.id;
+          if (verdict !== "GONE") continue;
           const from = ((link.originSide as Side | null) ?? "A") as Side;
           const copyGid = sides[otherSide(from)].productGid;
           await tx.productMapping.update({
@@ -2435,9 +2805,10 @@ async function feedStep(
             from,
           );
         }
-        const left = rows.length - queued;
         const next: FeedCursor | null =
-          left > 0 ? cursor : { phase: "trial", after: null };
+          stopped || rows.length > room
+            ? { phase: "turnedOff", after }
+            : { phase: "trial", after: null };
         await save(next);
         return { queued, next };
       }
@@ -2565,9 +2936,13 @@ export async function rearmCopies(now: Date) {
     )
       continue;
     if (job?.status === "DEAD_LETTER") {
-      await prisma.productMapping.updateMany({
-        where: { id: link.id, state: { in: LIVE_LINK_STATES }, copyRound: link.copyRound },
-        data: { state: "FAILED", lastError: job.lastError?.slice(0, 500) ?? "COPY_FAILED" },
+      // A FAILED link copies nothing, so it claims no SKU until Retry failed.
+      await prisma.$transaction(async (tx) => {
+        const { count } = await tx.productMapping.updateMany({
+          where: { id: link.id, state: { in: LIVE_LINK_STATES }, copyRound: link.copyRound },
+          data: { state: "FAILED", lastError: job.lastError?.slice(0, 500) ?? "COPY_FAILED" },
+        });
+        if (count) await releaseClaims(tx, link.id);
       });
       rearmed++;
       continue;
