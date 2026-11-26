@@ -446,6 +446,21 @@ export async function shopifyRequest<T>(
   return body.data;
 }
 
+/**
+ * Whether this store's bucket, as its last answer left it and refilled since, holds
+ * under half its maximum: the stock sweeps stop then (WPAS-v2 section 4.6). Unknown
+ * means not low.
+ */
+export function budgetBelowHalf(shopDomain: string, now = Date.now()) {
+  const budget = budgets.get(normalizeShop(shopDomain));
+  if (!budget || budget.maximumAvailable <= 0) return false;
+  const available = Math.min(
+    budget.maximumAvailable,
+    budget.currentlyAvailable + ((now - budget.at) / 1000) * budget.restoreRate,
+  );
+  return available < budget.maximumAvailable / 2;
+}
+
 /** Keeps what Shopify said of the shop's bucket, and of this document's cost. */
 function remember(
   shop: string,

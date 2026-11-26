@@ -29,6 +29,7 @@ import {
 } from "./authorization.server";
 import { getWorkspace } from "./control-plane.server";
 import { databaseNow } from "./database-clock.server";
+import { oldPathRefused } from "./pair-controls.server";
 
 type Tx = Prisma.TransactionClient;
 const actorKey = (actor: Actor) => `${actor.shop}:${actor.userId}`;
@@ -498,6 +499,8 @@ export async function scheduleAutomaticSync(at?: Date) {
         where: { id: consent.policyId },
       });
       if (!policy?.enabled || policy.status !== "ACTIVE") continue;
+      // A one-way plan would undo a sale on a two-way pair (WPAS-v2 section 6).
+      if (await oldPathRefused(tx, consent.workspaceId)) continue;
       await tx.syncJob.create({
         data: {
           workspaceId: consent.workspaceId,
@@ -559,6 +562,11 @@ export async function processAutomaticPreview(
   await assertJobConsent(job).catch((error: unknown) =>
     holdChangedConsent(job, error),
   );
+  if (await oldPathRefused(prisma, job.workspaceId))
+    throw new SyncError(
+      "AUTOMATION_ON",
+      "Automatic two-way sync is set up for this pair; the one-way plan path refuses it.",
+    );
   const { buildLivePreview } = await import("./sync-engine.server");
   const live = await buildLivePreview(job.policyId, progress);
   await progress();

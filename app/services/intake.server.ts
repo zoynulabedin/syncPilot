@@ -31,6 +31,8 @@ const DIRTY_SETTLE_MS = 5_000;
 const DIRTY_CAP_MS = 60_000;
 /** A webhook wakes its key a quarter second later, so a burst is read once. */
 const WEBHOOK_WAKE_MS = 250;
+/** Ids per statement when signalling, well under PostgreSQL's bind limit. */
+export const SIGNAL_CHUNK = 1000;
 
 export type Signal = "WEBHOOK" | "SWEEP" | "VERIFY" | "RECOVERY" | "OWNER";
 type Decision = {
@@ -65,9 +67,22 @@ export async function signalSides(
   signal: Signal,
   now: Date,
   options: { signedUpdatedAt?: Date | null; wakeInMs?: number } = {},
-) {
+): Promise<number> {
   if (!sideIds.length) return 0;
   const ids = [...new Set(sideIds)].sort();
+  // PostgreSQL takes at most 32,767 bind parameters a statement: 1,000 ids at a time.
+  if (ids.length > SIGNAL_CHUNK) {
+    let signalled = 0;
+    for (let at = 0; at < ids.length; at += SIGNAL_CHUNK)
+      signalled += await signalSides(
+        tx,
+        ids.slice(at, at + SIGNAL_CHUNK),
+        signal,
+        now,
+        options,
+      );
+    return signalled;
+  }
   const sides = await tx.$queryRaw<{ id: string; stockKeyId: string }[]>`
     SELECT id, "stockKeyId" FROM "StockKeySide" WHERE id IN (${Prisma.join(ids)})`;
   const keys = [...new Set(sides.map((side) => side.stockKeyId))].sort();

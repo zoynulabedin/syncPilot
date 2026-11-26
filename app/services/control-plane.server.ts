@@ -51,6 +51,13 @@ import {
 } from "../domain/sides";
 import { cancelJobs, closeJobWork } from "./job-cleanup.server";
 import {
+  adoptPairRows,
+  oldPathRefused,
+  pauseWorkspacePairs,
+  revokedPairOf,
+} from "./pair-controls.server";
+import { openLocationKeys, readNewLocation } from "./stock-lane.server";
+import {
   linkProduct,
   linkVariants,
   mappedLocations,
@@ -480,14 +487,20 @@ export async function confirmPairing(actor: Actor, input: unknown) {
         },
       ],
     });
-    await tx.storePair.create({
+    // The same two stores paired again keep their old orientation, rows and numbers.
+    const previous = await revokedPairOf(tx, [
+      request.initiatingShop,
+      request.destinationShop,
+    ]);
+    const created = await tx.storePair.create({
       data: {
         workspaceId: workspace.id,
-        sourceShop: request.initiatingShop,
-        targetShop: request.destinationShop,
+        sourceShop: previous?.sourceShop ?? request.initiatingShop,
+        targetShop: previous?.targetShop ?? request.destinationShop,
         requestId: request.id,
       },
     });
+    await adoptPairRows(tx, previous, created);
     const verified = await tx.storePairingRequest.update({
       where: { id: request.id },
       data: {
@@ -555,6 +568,7 @@ export async function disconnectStore(actor: Actor, shop: string) {
   requireOwner(actor);
   return serial(async (tx) => {
     const context = await requirePairAccess(actor, normalizeShop(shop), tx);
+    await pauseWorkspacePairs(tx, context.workspaceId, "UNINSTALL");
     await tx.syncPolicy.updateMany({
       where: { workspaceId: context.workspaceId },
       data: { enabled: false, status: "PAUSED" },
@@ -1045,6 +1059,13 @@ async function saveLocationMapping(
   sourceShop: string,
   targetShop: string,
 ) {
+  // A new location opens keys (4.4); the live levels there are read first, each store
+  // with its own token.
+  const outside = await requirePairAccess(actor, sourceShop);
+  const levels = await readNewLocation(outside.workspaceId, outside.pair, {
+    [sideOfShop(outside.pair, sourceShop)]: data.sourceGid,
+    [sideOfShop(outside.pair, targetShop)]: data.targetGid,
+  } as Record<Side, string>);
   return serial(async (tx) => {
     const context = await requirePairAccess(actor, sourceShop, tx);
     await requirePairAccess(actor, targetShop, tx);
@@ -1122,6 +1143,20 @@ async function saveLocationMapping(
           data: columns,
         })
       : await tx.locationMapping.create({ data: columns });
+    const keys =
+      pair.id === outside.pair.id
+        ? await openLocationKeys(
+            tx,
+            {
+              workspaceId: context.workspaceId,
+              pair,
+              locationMappingId: mapping.id,
+              location: locations,
+              levels,
+            },
+            await databaseNow(tx),
+          )
+        : 0;
     await invalidatePlans(tx, actor, context.workspaceId);
     await audit(
       tx,
@@ -1130,7 +1165,7 @@ async function saveLocationMapping(
       "LOCATIONMapping",
       mapping.id,
       context.workspaceId,
-      data,
+      { ...data, keys },
     );
     return mapping;
   });
@@ -1498,6 +1533,13 @@ export async function updatePolicy(
 export async function approvePreview(actor: Actor, previewId: string) {
   requireOwner(actor);
   const context = await requireWorkspace(actor);
+  // A one-way plan would undo a sale on a two-way pair (WPAS-v2 section 6).
+  if (await oldPathRefused(prisma, context.workspaceId))
+    throw new DomainError(
+      "AUTOMATION_ON",
+      "Automatic two-way sync is set up for this pair, so a one-way plan cannot be applied. Turn it off first.",
+      409,
+    );
   const preview = await prisma.syncPreview.findFirst({
     where: { id: previewId, workspaceId: context.workspaceId },
   });

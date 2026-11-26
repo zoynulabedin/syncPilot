@@ -27,7 +27,9 @@
     "check": "npm run typecheck && npm run lint && npm test && npm run build",
     "sessions:encrypt": "node --env-file-if-exists=.env --import tsx scripts/encrypt-sessions.ts",
     "backup:encrypted": "node --env-file-if-exists=.env --import tsx scripts/backup-encrypted.ts",
-    "restore:encrypted": "node --env-file-if-exists=.env --import tsx scripts/restore-encrypted.ts"
+    "restore:encrypted": "node --env-file-if-exists=.env --import tsx scripts/restore-encrypted.ts",
+    "stock:after-restore": "node --env-file-if-exists=.env --import tsx scripts/stock-after-restore.ts",
+    "contract:devstore": "node --env-file-if-exists=.env --import tsx scripts/devstore-contract.ts"
   },
   "type": "module",
   "engines": {
