@@ -27,11 +27,14 @@ export const deletes = {
   echo: true,
   /** An asynchronous delete leaves the product in place until finished by the test. */
   running: new Map<string, string>(),
+  /** Full variant nodes per product GID, every field the 2026-10 document asks for. */
+  variants: new Map<string, Record<string, unknown>[]>(),
   reset() {
     this.faults = [];
     this.images.clear();
     this.echo = true;
     this.running.clear();
+    this.variants.clear();
   },
   /** The productDelete calls that reached a store. */
   sent() {
@@ -81,7 +84,10 @@ export async function request(
   const media =
     operation === "SyncPilotProductMedia" &&
     deletes.images.has(String(variables.id));
-  if (!own.includes(operation) && !media)
+  const variants =
+    operation === "SyncPilotProductVariants" &&
+    deletes.variants.has(String(variables.id));
+  if (!own.includes(operation) && !media && !variants)
     return fake.request(shop, document, variables, options);
   const verdict = requiredGates(document, variables, options);
   if ("refused" in verdict)
@@ -213,6 +219,20 @@ export async function request(
                     publishDate: null,
                   },
                 ],
+              },
+            }
+          : null,
+      };
+    }
+    case "SyncPilotProductVariants": {
+      const product = store.get(String(variables.id));
+      return {
+        product: product
+          ? {
+              id: product.id,
+              variants: {
+                nodes: deletes.variants.get(product.id) ?? [],
+                pageInfo: { hasNextPage: false, endCursor: null },
               },
             }
           : null,
