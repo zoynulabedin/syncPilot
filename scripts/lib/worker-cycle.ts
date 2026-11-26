@@ -5,7 +5,8 @@ export type MaintenanceStage =
   | "RETENTION"
   | "SIGN_IN_CLEANUP"
   | "RATE_LIMIT_CLEANUP"
-  | "ALERT_SCHEDULING";
+  | "ALERT_SCHEDULING"
+  | "SYNC_PURGE";
 
 type MaintenanceTask = {
   stage: MaintenanceStage;

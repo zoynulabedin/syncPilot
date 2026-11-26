@@ -23,6 +23,13 @@ import {
   scheduleReconciliations,
 } from "../app/services/sync-engine.server";
 import {
+  heartbeatGapBefore,
+  recoverAllPairs,
+  runStockOnce,
+} from "../app/services/stock-lane.server";
+import { purgeSyncRows } from "../app/services/sync-purge.server";
+import { writeGates } from "../app/domain/write-gates";
+import {
   type ShopifyApps,
   ShopifyAppsError,
   shopifyApps,
@@ -75,6 +82,7 @@ const runCycle = createWorkerCycle({
     { stage: "SIGN_IN_CLEANUP", run: cleanLapsedSignIns },
     { stage: "RATE_LIMIT_CLEANUP", run: () => cleanExpiredRateLimits() },
     { stage: "ALERT_SCHEDULING", run: scheduleNotifications },
+    { stage: "SYNC_PURGE", run: () => purgeSyncRows() },
   ],
   runJob: () => runWorkerOnce(workerId),
   deliverAlert: deliverNotification,
@@ -85,11 +93,14 @@ const runCycle = createWorkerCycle({
     );
   },
 });
+const switches = writeGates();
 logger.info(
   {
     workerId,
-    writesEnabled: process.env.SYNC_WRITE_ENABLED === "true",
-    inventoryWritesEnabled: process.env.INVENTORY_WRITE_ENABLED === "true",
+    writesEnabled: switches.SYNC,
+    inventoryWritesEnabled: switches.INVENTORY,
+    automaticSyncEnabled: switches.AUTOMATIC,
+    productDeletesEnabled: switches.DELETE,
   },
   "SyncPilot worker starting",
 );
@@ -125,15 +136,43 @@ try {
     process.exitCode = 1;
     stopping = true;
   }
-  while (!stopping) {
+  // Read before either loop writes this worker's heartbeat: after a gap of over five
+  // minutes signals may have been missed, so recovery signals every side once.
+  let recovered = stopping;
+  while (!recovered && !stopping) {
     try {
-      const result = await runCycle();
-      if (!result.processed) await pause(1000);
+      if (await heartbeatGapBefore(workerId)) await recoverAllPairs();
+      recovered = true;
     } catch {
       dependencyUnavailable();
       await pause(5000);
     }
   }
+  // Two loops in one process: jobs, and intake with the stock lane, so a long import
+  // cannot block a sale's signal. Both finish before the database is let go.
+  const jobs = async () => {
+    while (!stopping) {
+      try {
+        const result = await runCycle();
+        if (!result.processed) await pause(1000);
+      } catch {
+        dependencyUnavailable();
+        await pause(5000);
+      }
+    }
+  };
+  const stock = async () => {
+    while (!stopping) {
+      try {
+        const { sleepMs } = await runStockOnce(workerId);
+        if (sleepMs) await pause(sleepMs);
+      } catch {
+        dependencyUnavailable();
+        await pause(5000);
+      }
+    }
+  };
+  await Promise.all([jobs(), stock()]);
 } finally {
   await databaseNow()
     .then((seenAt) =>

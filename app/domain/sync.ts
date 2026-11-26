@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { writeGates } from "./write-gates";
 
 export const PRODUCT_FIELDS = [
   "title",
@@ -101,6 +102,8 @@ export type SyncChange = {
 };
 
 export class SyncError extends Error {
+  /** For THROTTLED: how long Shopify asked to wait, from Retry-After or throttleStatus. */
+  retryAfterMs?: number;
   constructor(
     public code: string,
     message: string,
@@ -207,10 +210,8 @@ export function globalWritesEnabled(
   inventory = false,
   env: Record<string, string | undefined> = process.env,
 ) {
-  return (
-    env.SYNC_WRITE_ENABLED === "true" &&
-    (!inventory || env.INVENTORY_WRITE_ENABLED === "true")
-  );
+  const gates = writeGates(env);
+  return gates.SYNC && (!inventory || gates.INVENTORY);
 }
 export function assertWriteGates(inventory = false) {
   if (!globalWritesEnabled(inventory))

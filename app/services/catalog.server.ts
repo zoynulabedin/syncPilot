@@ -43,18 +43,40 @@ export const productSchema = z.object({
     })
     .optional(),
 });
-export const variantSchema = z.object({
-  id: z.string(),
-  sku: z.string().nullable(),
-  barcode: z.string().nullable(),
-  price: z.string(),
-  compareAtPrice: z.string().nullable(),
-  taxable: z.boolean().optional(),
-  inventoryPolicy: z.enum(["DENY", "CONTINUE"]).optional(),
-  selectedOptions: z.array(z.object({ name: z.string(), value: z.string() })),
-  product: z.object({ id: z.string() }),
-  inventoryItem: z.object({ id: z.string(), tracked: z.boolean() }).nullable(),
-});
+/**
+ * The reads ask for `barcodes`, since `barcode` is deprecated in 2026-10; the old path
+ * keeps one barcode per variant, the first. A stored or older record holds `barcode`.
+ */
+const firstBarcode = (value: unknown) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const record = value as Record<string, unknown>;
+  if ("barcode" in record || !("barcodes" in record)) return value;
+  const nodes = (record.barcodes as { nodes?: { value?: unknown }[] } | null)
+    ?.nodes;
+  const rest = { ...record };
+  delete rest.barcodes;
+  return {
+    ...rest,
+    barcode: Array.isArray(nodes) ? (nodes[0]?.value ?? null) : null,
+  };
+};
+export const variantSchema = z.preprocess(
+  firstBarcode,
+  z.object({
+    id: z.string(),
+    sku: z.string().nullable(),
+    barcode: z.string().nullable(),
+    price: z.string(),
+    compareAtPrice: z.string().nullable(),
+    taxable: z.boolean().optional(),
+    inventoryPolicy: z.enum(["DENY", "CONTINUE"]).optional(),
+    selectedOptions: z.array(z.object({ name: z.string(), value: z.string() })),
+    product: z.object({ id: z.string() }),
+    inventoryItem: z
+      .object({ id: z.string(), tracked: z.boolean() })
+      .nullable(),
+  }),
+);
 const locationSchema = z.object({
   id: z.string(),
   name: z.string(),

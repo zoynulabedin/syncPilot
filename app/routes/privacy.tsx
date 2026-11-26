@@ -26,9 +26,17 @@ export default function Privacy() {
       <p>
         History cleanup is off by default. A workspace owner can enable daily
         cleanup and choose 7–3650 days in Settings. Cleanup deletes eligible
-        closed operational and audit records in bounded batches. Open conflicts,
-        failed or held jobs, current catalog snapshots and credentials remain
-        until resolved or the installation is erased.
+        closed operational and audit records in bounded batches. The stock log
+        is kept for at least 90 days, closed stock writes for at least 30, and
+        retired stock records for 90. Open conflicts, open stock writes, failed
+        or held jobs, current catalog snapshots and credentials remain until
+        resolved or the installation is erased.
+      </p>
+      <p>
+        Mechanical sync records are removed whatever that setting says: settled
+        change markers and finished write records after 7 days, rate counters
+        after 2 days, processed webhook receipts and finished sync jobs after 30
+        days, and catalog import runs beyond the last three per store.
       </p>
       <p>
         Shopify privacy deliveries are authenticated. Customer requests record

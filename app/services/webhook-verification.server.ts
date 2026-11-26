@@ -6,6 +6,7 @@ import {
   type WebhookValidation,
 } from "@shopify/shopify-api";
 import { normalizeShop } from "../domain/guards";
+import { parseExactJson } from "../domain/webhook-body";
 import { logger } from "./logger.server";
 import {
   WEBHOOK_BODY_LIMIT,
@@ -139,7 +140,8 @@ export async function verifyWebhook(
         throw rejectWebhook("WEBHOOK_HEADER_INVALID", { topic, shop });
       let payload: unknown;
       try {
-        payload = JSON.parse(rawBody);
+        // An id above 2^53 keeps its digits, which JSON.parse would round.
+        payload = parseExactJson(rawBody);
       } catch {
         throw rejectWebhook("WEBHOOK_BODY_INVALID", { topic, shop });
       }

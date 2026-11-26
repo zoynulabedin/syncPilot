@@ -136,8 +136,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
       }).catch((error: unknown) => error);
       expect((varied as Response).status).toBe(429);
       await expect(
-        enforceWebhookLimit({ shop: quiet, topic: "INVENTORY_LEVELS_UPDATE" }),
+        enforceWebhookLimit({ shop: quiet, topic: "PRODUCTS_UPDATE" }),
       ).resolves.toBeUndefined();
+      // Stock topics have their own bucket: a catalog storm cannot 429 a sale's signal.
+      for (const topic of ["INVENTORY_LEVELS_UPDATE", "INVENTORY_ITEMS_UPDATE"])
+        await expect(
+          enforceWebhookLimit({ shop: busy, topic }),
+        ).resolves.toBeUndefined();
       for (const topic of [
         "APP_UNINSTALLED",
         "APP_SCOPES_UPDATE",
@@ -150,10 +155,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         ).resolves.toBeUndefined();
       const rows = await prisma.$queryRaw<
         Array<{ key: string; count: number }>
-      >`SELECT "key", "count" FROM "RequestRateLimit" WHERE "key" IN (${key}, ${rateLimitKey("webhook:catalog", quiet)}) ORDER BY "count" DESC`;
+      >`SELECT "key", "count" FROM "RequestRateLimit" WHERE "key" IN (${key}, ${rateLimitKey("webhook:catalog", quiet)}, ${rateLimitKey("webhook:stock", busy)}) ORDER BY "count" DESC, "key"`;
       expect(rows).toEqual([
         { key, count: RATE_LIMITS.shopCatalogWebhook },
-        { key: rateLimitKey("webhook:catalog", quiet), count: 1 },
+        ...[
+          { key: rateLimitKey("webhook:catalog", quiet), count: 1 },
+          { key: rateLimitKey("webhook:stock", busy), count: 2 },
+        ].sort((a, b) => b.count - a.count || a.key.localeCompare(b.key)),
       ]);
     });
 

@@ -205,6 +205,7 @@ async function reviewedPlan(f: Pair, policyId: string) {
       targetShopDomain: f.targetShop,
       targetProductGid: changes[0].targetId,
       verifiedAt: new Date(),
+      linkKey: randomUUID(),
     },
   });
   return freshPlan(f, policyId);

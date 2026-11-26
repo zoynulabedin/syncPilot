@@ -9,7 +9,15 @@ export async function recordVerifiedWebhook(
   shopDomain: string,
   topic: string,
   resourceId?: string,
-  correlation: { eventId?: string; triggeredAt?: Date } = {},
+  correlation: {
+    eventId?: string;
+    triggeredAt?: Date;
+    /** What intake reads instead of the body, which is never stored. */
+    locationGid?: string;
+    signedUpdatedAt?: Date;
+    catalogHash?: string | null;
+    stockHash?: string | null;
+  } = {},
 ) {
   const deliveryId = request.headers.get("x-shopify-webhook-id");
   if (!deliveryId || deliveryId.length > 200) {
@@ -27,6 +35,10 @@ export async function recordVerifiedWebhook(
       status: "RECEIVED",
       eventId: correlation.eventId,
       triggeredAt: correlation.triggeredAt,
+      locationGid: correlation.locationGid,
+      signedUpdatedAt: correlation.signedUpdatedAt,
+      catalogHash: correlation.catalogHash,
+      stockHash: correlation.stockHash,
     },
     skipDuplicates: true,
   });

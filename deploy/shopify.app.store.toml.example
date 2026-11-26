@@ -1,7 +1,7 @@
 # What each real store's own app needs: one app per store, every one served by the
 # same SyncPilot server and database. Create these apps only once the two-way sync
-# packages have shipped. This subscribes to inventory_items/update, and the route it
-# sends to, /webhooks/inventory/items/update, does not exist until then.
+# packages have shipped. This subscribes to inventory_items/update, whose route,
+# /webhooks/inventory/items/update, exists from two-way sync package 1.
 #
 # For each store: create an app, choose Custom distribution for that one store with
 # "Allow multi-store installs for one Plus organization" cleared, copy this file to

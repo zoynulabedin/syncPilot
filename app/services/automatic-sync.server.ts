@@ -1,3 +1,4 @@
+import { OLD_PLAN_OPERATIONS } from "../domain/job-operations";
 import {
   Prisma,
   type AutomaticConsent,
@@ -488,7 +489,7 @@ export async function scheduleAutomaticSync(at?: Date) {
           where: {
             policyId: consent.policyId,
             status: { in: ["PENDING", "RETRY", "RUNNING"] },
-            operation: { in: ["AUTO_PREVIEW", "APPLY_PREVIEW"] },
+            operation: { in: [...OLD_PLAN_OPERATIONS] },
           },
         })
       )

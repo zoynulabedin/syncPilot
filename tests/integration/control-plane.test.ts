@@ -55,6 +55,38 @@ const changes = [
     after: "New",
   },
 ];
+// Linking products reads both stores live, each with its own token. Each product
+// here has one untracked default variant, so no stock is read.
+const shopify = vi.hoisted(() => ({
+  request: vi.fn(
+    async (_shop: string, doc: string, variables: Record<string, unknown>) => {
+      const id = String(variables.id);
+      if (!doc.includes("SyncPilotProductVariants"))
+        throw new Error("Unexpected synthetic GraphQL operation");
+      return {
+        product: {
+          id,
+          variants: {
+            nodes: [
+              {
+                id: id.replace("Product", "ProductVariant"),
+                selectedOptions: [{ name: "Title", value: "Default Title" }],
+                inventoryItem: {
+                  id: id.replace("Product", "InventoryItem"),
+                  tracked: false,
+                },
+              },
+            ],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      };
+    },
+  ),
+}));
+vi.mock("../../app/services/shopify-client.server", () => ({
+  shopifyRequest: shopify.request,
+}));
 vi.mock("../../app/services/sync-engine.server", () => ({
   buildPreview: vi.fn(async () => ({
     sourceHash: "source-hash",
@@ -350,27 +382,33 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
             data: { status: "CANCELLED" },
           });
         });
-        it("holds mapping changes for a running job until its lease runs out", async () => {
+        it("holds location map changes for a running write job until its lease runs out", async () => {
           const f = await fixture();
-          await Promise.all([product(f.a.shop, 100), product(f.b.shop, 200)]);
+          for (const [shopDomain, locationGid] of [
+            [f.a.shop, "gid://shopify/Location/100"],
+            [f.b.shop, "gid://shopify/Location/200"],
+          ])
+            await prisma.locationSnapshot.create({
+              data: { shopDomain, locationGid, name: "Main", isActive: true },
+            });
           const running = await prisma.syncJob.create({
             data: {
               workspaceId: f.workspaceId,
               policyId: "",
               sourceShop: f.a.shop,
-              targetShop: f.a.shop,
-              operation: "CATALOG_IMPORT",
+              targetShop: f.b.shop,
+              operation: "APPLY_PREVIEW",
               status: "RUNNING",
               leaseOwner: "live-worker",
               leaseUntil: await fromDatabase(MINUTE),
             },
           });
           const mapping = {
-            kind: "PRODUCT",
+            kind: "LOCATION",
             sourceShop: f.a.shop,
             targetShop: f.b.shop,
-            sourceGid: "gid://shopify/Product/100",
-            targetGid: "gid://shopify/Product/200",
+            sourceGid: "gid://shopify/Location/100",
+            targetGid: "gid://shopify/Location/200",
           };
           await expect(saveMapping(f.a, mapping)).rejects.toMatchObject({
             code: "JOB_RUNNING",
@@ -419,19 +457,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         code: "MEMBERSHIP_REQUIRED",
       });
     });
-    it("requires imported identities and rejects target collisions or third-store mappings", async () => {
+    it("rejects a link whose product is already linked, and a store outside the pair", async () => {
       const { a, b, c } = await fixture();
-      await Promise.all([
-        product(a.shop, 100),
-        product(a.shop, 101),
-        product(b.shop, 200),
-      ]);
       const mapping = {
         kind: "PRODUCT",
         sourceShop: a.shop,
         targetShop: b.shop,
         sourceGid: "gid://shopify/Product/100",
         targetGid: "gid://shopify/Product/200",
+        winner: a.shop,
       };
       await saveMapping(a, mapping);
       await expect(
@@ -471,6 +505,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
           targetShopDomain: b.shop,
           sourceProductGid: `gid://shopify/Product/${1000 + n}`,
           targetProductGid: `gid://shopify/Product/${2000 + n}`,
+          linkKey: `${workspaceId}-link-${n}`,
           createdAt,
         })),
       });
@@ -694,6 +729,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         targetShop: b.shop,
         sourceGid: "gid://shopify/Product/100",
         targetGid: "gid://shopify/Product/200",
+        winner: a.shop,
       });
       const policy = await savePolicy(a, policyData(a.shop, b.shop));
       const preview = await prisma.syncPreview.create({

@@ -50,28 +50,207 @@ export async function receivePrivacyRequest(
   return prisma.privacyRequest.findUniqueOrThrow({ where: { deliveryKey } });
 }
 
+/**
+ * Every model, by how erasure empties it for one store. A test walks Prisma's data model
+ * and fails on any model listed nowhere, so a new table cannot be left behind. The new
+ * tables hold product data and no customer data; Workspace relations are Restrict, so
+ * the plain-id ones are deleted by hand, before the mapping deletes.
+ */
+export const ERASURE_COVERAGE = {
+  byWorkspace: [
+    "Workspace",
+    "WorkspaceMember",
+    "StorePair",
+    "SyncPolicy",
+    "ProductMapping",
+    "VariantMapping",
+    "LocationMapping",
+    "SyncJob",
+    "SyncConflict",
+    "SyncPreview",
+    "ReconciliationRun",
+    "NotificationSetting",
+    "AutomaticConsent",
+    "StockPool",
+    "AuditEvent",
+    "PairAutomation",
+    "StockKey",
+    "StockOp",
+    "StockEvent",
+    "DirtyResource",
+    "SkuClaim",
+    "GuardCounter",
+    "FirstCopyRun",
+  ],
+  byShop: [
+    "ShopConnection",
+    "Session",
+    "StorePairingRequest",
+    "CatalogSnapshot",
+    "ProductSnapshot",
+    "VariantSnapshot",
+    "LocationSnapshot",
+    "InventorySnapshot",
+    "CatalogOperation",
+    "WebhookEvent",
+    "ShopStockHealth",
+  ],
+  byCascade: {
+    StockKeySide: "StockKey",
+    LinkSide: "ProductMapping",
+    MediaLink: "ProductMapping",
+    WriteIntent: "ProductMapping",
+    SyncAttempt: "SyncJob",
+    StockAllocation: "StockPool",
+    StockReservation: "StockPool",
+    StockLedgerOperation: "StockPool",
+    OperationalAlert: "Workspace",
+    NotificationDelivery: "Workspace",
+  },
+  /** Kept: no store data, or the request's own receipt with its store removed. */
+  kept: ["PrivacyRequest", "RequestRateLimit", "WorkerHeartbeat"],
+} as const;
+
+/** Rows deleted outside the erasure transaction, in batches, so it fits in 30 s. */
+const ERASURE_BATCH = 1000;
+
+type Eligibility =
+  | { kind: "SKIP" }
+  | { kind: "HOLD" }
+  | { kind: "ERASE"; shop: string; ids: string[] };
+
+/**
+ * Whether this request may erase now, and every workspace the store ever belonged to.
+ * Uninstall detaches connections, so historical references are found too.
+ */
+async function eligibility(
+  tx: Prisma.TransactionClient,
+  id: string,
+): Promise<Eligibility> {
+  const request = await tx.privacyRequest.findUnique({ where: { id } });
+  if (
+    !request ||
+    request.status !== "PENDING" ||
+    !request.shopDomain ||
+    request.topic !== "SHOP_REDACT"
+  )
+    return { kind: "SKIP" };
+  const shop = request.shopDomain;
+  const connection = await tx.shopConnection.findUnique({
+    where: { shopDomain: shop },
+  });
+  if (
+    connection &&
+    (connection.status !== "UNINSTALLED" ||
+      !connection.uninstalledAt ||
+      connection.uninstalledAt > request.receivedAt)
+  )
+    return { kind: "HOLD" };
+  if (
+    connection?.uninstalledAt &&
+    connection.uninstalledAt > erasureCutoff(await databaseNow(tx))
+  )
+    return { kind: "SKIP" };
+  const either = {
+    OR: [{ sourceShopDomain: shop }, { targetShopDomain: shop }],
+  };
+  const distinct = {
+    select: { workspaceId: true },
+    distinct: "workspaceId",
+  } as const;
+  const found = await Promise.all([
+    tx.workspaceMember.findMany({ where: { shopDomain: shop }, ...distinct }),
+    tx.storePair.findMany({
+      where: { OR: [{ sourceShop: shop }, { targetShop: shop }] },
+      ...distinct,
+    }),
+    tx.syncPolicy.findMany({ where: either, ...distinct }),
+    tx.productMapping.findMany({ where: either, ...distinct }),
+    tx.variantMapping.findMany({ where: either, ...distinct }),
+    tx.locationMapping.findMany({ where: either, ...distinct }),
+    tx.syncJob.findMany({
+      where: { OR: [{ sourceShop: shop }, { targetShop: shop }] },
+      ...distinct,
+    }),
+    tx.auditEvent.findMany({
+      where: { shopDomain: shop, workspaceId: { not: null } },
+      ...distinct,
+    }),
+    tx.dirtyResource.findMany({ where: { shopDomain: shop }, ...distinct }),
+    tx.stockOp.findMany({ where: { shopDomain: shop }, ...distinct }),
+    tx.stockKey.findMany({
+      where: { sides: { some: { shopDomain: shop } } },
+      ...distinct,
+    }),
+  ]);
+  const ids = [
+    ...new Set(
+      [
+        connection?.workspaceId,
+        ...found.flat().map((row) => row.workspaceId),
+      ].filter((value): value is string => !!value),
+    ),
+  ];
+  return { kind: "ERASE", shop, ids };
+}
+
+/**
+ * The stock log and closed stock writes can be large, so they go first, a batch per
+ * short transaction, each one re-checking that the request may still erase.
+ */
+async function eraseStockHistory(id: string) {
+  for (;;) {
+    const deleted = await prisma.$transaction(
+      async (tx) => {
+        const locked = await tx.$queryRaw<
+          { id: string }[]
+        >`SELECT id FROM "PrivacyRequest" WHERE id = ${id} AND status = 'PENDING' FOR UPDATE SKIP LOCKED`;
+        if (!locked.length) return 0;
+        const allowed = await eligibility(tx, id);
+        if (allowed.kind !== "ERASE" || !allowed.ids.length) return 0;
+        const events = await tx.stockEvent.findMany({
+          where: { workspaceId: { in: allowed.ids } },
+          select: { id: true },
+          take: ERASURE_BATCH,
+        });
+        const ops = await tx.stockOp.findMany({
+          where: {
+            workspaceId: { in: allowed.ids },
+            status: { notIn: ["SENT", "AMBIGUOUS"] },
+          },
+          select: { id: true },
+          take: ERASURE_BATCH,
+        });
+        const removed =
+          (
+            await tx.stockEvent.deleteMany({
+              where: { id: { in: events.map((row) => row.id) } },
+            })
+          ).count +
+          (
+            await tx.stockOp.deleteMany({
+              where: { id: { in: ops.map((row) => row.id) } },
+            })
+          ).count;
+        return removed;
+      },
+      { timeout: 30_000 },
+    );
+    if (deleted < ERASURE_BATCH) return;
+  }
+}
+
 /** Erase store-specific data and revoke shared state, preserving every other shop's private catalog and sessions. */
 export async function processPrivacyRequest(id: string) {
+  await eraseStockHistory(id);
   return prisma.$transaction(
     async (tx) => {
       const locked = await tx.$queryRaw<
         { id: string }[]
       >`SELECT id FROM "PrivacyRequest" WHERE id = ${id} AND status = 'PENDING' FOR UPDATE SKIP LOCKED`;
       if (!locked.length) return false;
-      const request = await tx.privacyRequest.findUniqueOrThrow({
-        where: { id },
-      });
-      if (!request.shopDomain || request.topic !== "SHOP_REDACT") return false;
-      const shop = request.shopDomain;
-      const connection = await tx.shopConnection.findUnique({
-        where: { shopDomain: shop },
-      });
-      if (
-        connection &&
-        (connection.status !== "UNINSTALLED" ||
-          !connection.uninstalledAt ||
-          connection.uninstalledAt > request.receivedAt)
-      ) {
+      const allowed = await eligibility(tx, id);
+      if (allowed.kind === "HOLD") {
         await tx.privacyRequest.update({
           where: { id },
           data: {
@@ -81,85 +260,8 @@ export async function processPrivacyRequest(id: string) {
         });
         return false;
       }
-      if (
-        connection?.uninstalledAt &&
-        connection.uninstalledAt > erasureCutoff(await databaseNow(tx))
-      )
-        return false;
-      // Uninstall detaches connections, so discover historical workspace references too.
-      const [
-        members,
-        pairs,
-        policies,
-        products,
-        variants,
-        locations,
-        jobs,
-        audits,
-      ] = await Promise.all([
-        tx.workspaceMember.findMany({
-          where: { shopDomain: shop },
-          select: { workspaceId: true },
-        }),
-        tx.storePair.findMany({
-          where: { OR: [{ sourceShop: shop }, { targetShop: shop }] },
-          select: { workspaceId: true },
-        }),
-        tx.syncPolicy.findMany({
-          where: {
-            OR: [{ sourceShopDomain: shop }, { targetShopDomain: shop }],
-          },
-          select: { workspaceId: true },
-        }),
-        tx.productMapping.findMany({
-          where: {
-            OR: [{ sourceShopDomain: shop }, { targetShopDomain: shop }],
-          },
-          select: { workspaceId: true },
-          distinct: ["workspaceId"],
-        }),
-        tx.variantMapping.findMany({
-          where: {
-            OR: [{ sourceShopDomain: shop }, { targetShopDomain: shop }],
-          },
-          select: { workspaceId: true },
-          distinct: ["workspaceId"],
-        }),
-        tx.locationMapping.findMany({
-          where: {
-            OR: [{ sourceShopDomain: shop }, { targetShopDomain: shop }],
-          },
-          select: { workspaceId: true },
-          distinct: ["workspaceId"],
-        }),
-        tx.syncJob.findMany({
-          where: { OR: [{ sourceShop: shop }, { targetShop: shop }] },
-          select: { workspaceId: true },
-          distinct: ["workspaceId"],
-        }),
-        tx.auditEvent.findMany({
-          where: { shopDomain: shop, workspaceId: { not: null } },
-          select: { workspaceId: true },
-          distinct: ["workspaceId"],
-        }),
-      ]);
-      const ids = [
-        ...new Set(
-          [
-            connection?.workspaceId,
-            ...[
-              ...members,
-              ...pairs,
-              ...policies,
-              ...products,
-              ...variants,
-              ...locations,
-              ...jobs,
-              ...audits,
-            ].map((row) => row.workspaceId),
-          ].filter((value): value is string => !!value),
-        ),
-      ];
+      if (allowed.kind !== "ERASE") return false;
+      const { shop, ids } = allowed;
       const workspace = { workspaceId: { in: ids } };
       await tx.shopConnection.updateMany({
         where: workspace,
@@ -172,6 +274,23 @@ export async function processPrivacyRequest(id: string) {
       await tx.syncPreview.deleteMany({ where: workspace });
       await tx.reconciliationRun.deleteMany({ where: workspace });
       await tx.notificationSetting.deleteMany({ where: workspace });
+      // The two-way sync's tables, by hand before the mapping deletes. Their sides,
+      // link sides, media links and intents go by cascade.
+      await tx.stockEvent.deleteMany({ where: workspace });
+      await tx.stockOp.deleteMany({
+        where: { OR: [workspace, { shopDomain: shop }] },
+      });
+      await tx.stockKey.deleteMany({
+        where: { OR: [workspace, { sides: { some: { shopDomain: shop } } }] },
+      });
+      await tx.pairAutomation.deleteMany({ where: workspace });
+      await tx.dirtyResource.deleteMany({
+        where: { OR: [workspace, { shopDomain: shop }] },
+      });
+      await tx.skuClaim.deleteMany({ where: workspace });
+      await tx.guardCounter.deleteMany({ where: workspace });
+      await tx.firstCopyRun.deleteMany({ where: workspace });
+      await tx.shopStockHealth.deleteMany({ where: { shopDomain: shop } });
       await tx.productMapping.deleteMany({ where: workspace });
       await tx.variantMapping.deleteMany({ where: workspace });
       await tx.locationMapping.deleteMany({ where: workspace });

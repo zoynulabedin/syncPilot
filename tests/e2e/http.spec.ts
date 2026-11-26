@@ -1093,6 +1093,7 @@ test("anonymous bodies over the limit get 413 before the server buffers them", a
   for (const route of [
     "/webhooks/products/update",
     "/webhooks/inventory/levels/update",
+    "/webhooks/inventory/items/update",
     "/webhooks/app/uninstalled",
     "/webhooks/app/scopes_update",
     "/webhooks/privacy",
@@ -1412,6 +1413,7 @@ test("forged product and inventory webhooks are rejected before persistence", as
   for (const route of [
     "/webhooks/products/update",
     "/webhooks/inventory/levels/update",
+    "/webhooks/inventory/items/update",
     "/webhooks/app/uninstalled",
     "/webhooks/privacy",
   ]) {
@@ -1542,6 +1544,7 @@ test("with one app per store, each store signs in through its own app, another a
         "inventory_levels/update",
         { inventory_item_id: 1 },
       ],
+      ["/webhooks/inventory/items/update", "inventory_items/update", { id: 1 }],
       [
         "/webhooks/privacy",
         "shop/redact",

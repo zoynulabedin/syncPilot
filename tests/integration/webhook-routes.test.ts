@@ -53,6 +53,7 @@ import {
 } from "../../app/services/rate-limit.server";
 import { logger } from "../../app/services/logger.server";
 import { anonymousBodies } from "../../app/services/request-body.server";
+import { runIntakeOnce } from "../../app/services/intake.server";
 import {
   SKEWS,
   fromDatabase,
@@ -131,6 +132,7 @@ let uninstalled: Action,
   privacy: Action,
   products: Action,
   inventory: Action,
+  inventoryItems: Action,
   login: Action,
   sessionStorage: Awaited<
     typeof import("../../app/shopify.server")
@@ -325,6 +327,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         await import("../../app/routes/webhooks.products.update"));
       ({ action: inventory } =
         await import("../../app/routes/webhooks.inventory.levels.update"));
+      ({ action: inventoryItems } =
+        await import("../../app/routes/webhooks.inventory.items.update"));
       ({ action: login } = await import("../../app/routes/auth.login/route"));
     });
     beforeEach(() => {
@@ -526,6 +530,270 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
       });
     });
 
+    describe("what the two-way sync takes from a delivery", () => {
+      /** A pair that is syncing, with one linked, tracked variant at one mapped location. */
+      async function syncing() {
+        const f = await pairedStores();
+        const pair = await prisma.storePair.findFirstOrThrow({
+          where: { workspaceId: f.workspaceId },
+        });
+        await prisma.pairAutomation.create({
+          data: {
+            workspaceId: f.workspaceId,
+            storePairId: pair.id,
+            status: "ON",
+            limits: {},
+          },
+        });
+        const link = await prisma.productMapping.create({
+          data: {
+            workspaceId: f.workspaceId,
+            sourceShopDomain: pair.sourceShop,
+            sourceProductGid: "gid://shopify/Product/788032119674292922",
+            targetShopDomain: pair.targetShop,
+            targetProductGid: "gid://shopify/Product/5",
+            linkKey: randomUUID(),
+          },
+        });
+        const variant = await prisma.variantMapping.create({
+          data: {
+            workspaceId: f.workspaceId,
+            sourceShopDomain: pair.sourceShop,
+            sourceVariantGid: "gid://shopify/ProductVariant/1",
+            sourceInventoryGid:
+              "gid://shopify/InventoryItem/271878346596884015",
+            targetShopDomain: pair.targetShop,
+            targetVariantGid: "gid://shopify/ProductVariant/2",
+            targetInventoryGid: "gid://shopify/InventoryItem/2",
+            productMappingId: link.id,
+          },
+        });
+        const location = await prisma.locationMapping.create({
+          data: {
+            workspaceId: f.workspaceId,
+            sourceShopDomain: pair.sourceShop,
+            sourceLocationGid: "gid://shopify/Location/24826418",
+            targetShopDomain: pair.targetShop,
+            targetLocationGid: "gid://shopify/Location/2",
+          },
+        });
+        const key = await prisma.stockKey.create({
+          data: {
+            workspaceId: f.workspaceId,
+            storePairId: pair.id,
+            variantMappingId: variant.id,
+            locationMappingId: location.id,
+            state: "ACTIVE",
+            sides: {
+              create: [
+                {
+                  side: "A",
+                  shopDomain: pair.sourceShop,
+                  itemGid: variant.sourceInventoryGid!,
+                  locationGid: location.sourceLocationGid,
+                },
+                {
+                  side: "B",
+                  shopDomain: pair.targetShop,
+                  itemGid: variant.targetInventoryGid!,
+                  locationGid: location.targetLocationGid,
+                },
+              ],
+            },
+          },
+          include: { sides: true },
+        });
+        return {
+          ...f,
+          link,
+          key,
+          sideA: key.sides.find((x) => x.side === "A")!,
+        };
+      }
+      const drain = async () => {
+        while ((await runIntakeOnce()).processed);
+      };
+
+      it("posts Shopify's documented inventory_levels/update sample verbatim and gets a stock signal, not UNMAPPED", async () => {
+        const f = await syncing();
+        const sample = `{
+  "inventory_item_id": 271878346596884015,
+  "location_id": 24826418,
+  "available": 10,
+  "updated_at": "2021-12-31T19:00:00-05:00",
+  "admin_graphql_api_id": "gid://shopify/InventoryLevel/24826418?inventory_item_id=271878346596884015"
+}`;
+        expect(
+          await status(
+            inventory,
+            delivery(
+              "/webhooks/inventory/levels/update",
+              "inventory_levels/update",
+              f.a.shop,
+              sample,
+            ),
+          ),
+        ).toBe(200);
+        const stored = await prisma.webhookEvent.findFirstOrThrow({
+          where: { shopDomain: f.a.shop, topic: "INVENTORY_LEVELS_UPDATE" },
+        });
+        expect(stored).toMatchObject({
+          resourceId: "gid://shopify/InventoryItem/271878346596884015",
+          locationGid: "gid://shopify/Location/24826418",
+          signedUpdatedAt: new Date("2022-01-01T00:00:00Z"),
+        });
+        // The delivered available is discarded: the inbox has no column for it.
+        await drain();
+        expect(
+          await prisma.webhookEvent.findUniqueOrThrow({
+            where: { id: stored.id },
+          }),
+        ).toMatchObject({ status: "PROCESSED", outcome: "STOCK_SIGNAL" });
+        expect(
+          await prisma.stockKeySide.findUniqueOrThrow({
+            where: { id: f.sideA.id },
+          }),
+        ).toMatchObject({ signalSeq: 1n, lastSignal: "WEBHOOK" });
+      });
+
+      it("stores a product delivery's GID, signed time and hashes, and never its body", async () => {
+        const f = await syncing();
+        const body = `{"id":788032119674292922,"title":"Secret title","updated_at":"2026-11-20T10:00:00Z","tags":"a, b","variants":[{"id":1,"sku":"SKU-1","price":"1.00","inventory_quantity":4}]}`;
+        expect(
+          await status(
+            products,
+            delivery(
+              "/webhooks/products/update",
+              "products/update",
+              f.a.shop,
+              body,
+            ),
+          ),
+        ).toBe(200);
+        const stored = await prisma.webhookEvent.findFirstOrThrow({
+          where: { shopDomain: f.a.shop, topic: "PRODUCTS_UPDATE" },
+        });
+        expect(stored).toMatchObject({
+          resourceId: "gid://shopify/Product/788032119674292922",
+          signedUpdatedAt: new Date("2026-11-20T10:00:00Z"),
+          catalogHash: expect.stringMatching(/^[a-f0-9]{32}$/),
+          stockHash: expect.stringMatching(/^[a-f0-9]{32}$/),
+        });
+        expect(JSON.stringify(stored)).not.toMatch(/Secret title|SKU-1/);
+        // A delete's body is only {id}: no hashes.
+        await status(
+          products,
+          delivery(
+            "/webhooks/products/update",
+            "products/delete",
+            f.a.shop,
+            `{"id":788032119674292922}`,
+          ),
+        );
+        expect(
+          await prisma.webhookEvent.findFirstOrThrow({
+            where: { shopDomain: f.a.shop, topic: "PRODUCTS_DELETE" },
+          }),
+        ).toMatchObject({
+          resourceId: "gid://shopify/Product/788032119674292922",
+          catalogHash: null,
+          stockHash: null,
+        });
+      });
+
+      it("takes inventory_items/update on its new route, signals the item, and marks its product dirty", async () => {
+        const f = await syncing();
+        expect(
+          await status(
+            inventoryItems,
+            delivery(
+              "/webhooks/inventory/items/update",
+              "inventory_items/update",
+              f.a.shop,
+              `{"id":271878346596884015,"sku":"SKU-1","tracked":true,"requires_shipping":true,"updated_at":"2026-11-20T10:00:00Z","admin_graphql_api_id":"gid://shopify/InventoryItem/271878346596884015"}`,
+            ),
+          ),
+        ).toBe(200);
+        await drain();
+        expect(
+          await prisma.webhookEvent.findFirstOrThrow({
+            where: { shopDomain: f.a.shop, topic: "INVENTORY_ITEMS_UPDATE" },
+          }),
+        ).toMatchObject({
+          resourceId: "gid://shopify/InventoryItem/271878346596884015",
+          status: "PROCESSED",
+          outcome: "STOCK_SIGNAL",
+        });
+        expect(
+          await prisma.dirtyResource.findUniqueOrThrow({
+            where: {
+              shopDomain_kind_gid: {
+                shopDomain: f.a.shop,
+                kind: "PRODUCT",
+                gid: "gid://shopify/Product/788032119674292922",
+              },
+            },
+          }),
+        ).toMatchObject({ productMappingId: f.link.id, version: 1n });
+        // Only that store's own app may sign it.
+        expect(
+          await status(
+            inventoryItems,
+            delivery(
+              "/webhooks/inventory/items/update",
+              "inventory_items/update",
+              f.a.shop,
+              "{}",
+              {
+                "X-Shopify-Hmac-Sha256": "forged",
+              },
+            ),
+          ),
+        ).toBe(401);
+      });
+
+      it("keeps a stock budget apart from the catalog budget", async () => {
+        const f = await pairedStores();
+        const shop = f.a.shop;
+        await prisma.$executeRaw`
+          INSERT INTO "RequestRateLimit" ("key", "count", "expiresAt")
+          VALUES (${rateLimitKey("webhook:catalog", shop)}, ${RATE_LIMITS.shopCatalogWebhook}, CURRENT_TIMESTAMP + INTERVAL '60 seconds')`;
+        expect(
+          await status(
+            products,
+            delivery("/webhooks/products/update", "products/update", shop, {
+              id: 1,
+            }),
+          ),
+        ).toBe(429);
+        expect(
+          await status(
+            inventory,
+            delivery(
+              "/webhooks/inventory/levels/update",
+              "inventory_levels/update",
+              shop,
+              { inventory_item_id: 1, location_id: 2 },
+            ),
+          ),
+        ).toBe(200);
+        await prisma.$executeRaw`
+          UPDATE "RequestRateLimit" SET "count" = ${RATE_LIMITS.shopStockWebhook}
+          WHERE "key" = ${rateLimitKey("webhook:stock", shop)}`;
+        expect(
+          await status(
+            inventoryItems,
+            delivery(
+              "/webhooks/inventory/items/update",
+              "inventory_items/update",
+              shop,
+              { id: 1 },
+            ),
+          ),
+        ).toBe(429);
+      });
+    });
+
     describe("bounded bodies", () => {
       it("refuses a declared oversize body without reading it, on every webhook route", async () => {
         const f = await pairedStores();
@@ -541,6 +809,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         for (const [path, route] of [
           ["/webhooks/products/update", products],
           ["/webhooks/inventory/levels/update", inventory],
+          ["/webhooks/inventory/items/update", inventoryItems],
           ["/webhooks/app/uninstalled", uninstalled],
           ["/webhooks/app/scopes_update", scopesUpdate],
           ["/webhooks/privacy", privacy],
@@ -594,7 +863,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         ).toBe(200);
         expect(
           await prisma.webhookEvent.count({
-            where: { shopDomain: f.a.shop, resourceId: "300" },
+            where: {
+              shopDomain: f.a.shop,
+              resourceId: "gid://shopify/Product/300",
+            },
           }),
         ).toBe(1);
       });
@@ -686,6 +958,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
               { inventory_item_id: 200 },
             ),
           ],
+          [
+            inventoryItems,
+            delivery(
+              "/webhooks/inventory/items/update",
+              "inventory_items/update",
+              shop,
+              { id: 200 },
+            ),
+          ],
           [login, loginForm()],
           [uninstalled, uninstall(shop)],
         ] as const;
@@ -735,7 +1016,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         expect(large.headers.get("Retry-After")).toBe("5");
         expect(
           await prisma.webhookEvent.count({
-            where: { shopDomain: f.a.shop, resourceId: "400" },
+            where: {
+              shopDomain: f.a.shop,
+              resourceId: "gid://shopify/Product/400",
+            },
           }),
         ).toBe(0);
         // The same delivery is accepted once there is room.

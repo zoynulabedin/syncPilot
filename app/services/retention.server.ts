@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { databaseNow } from "./database-clock.server";
+import { cleanStockHistory } from "./sync-purge.server";
 
 const batch = 500;
 const day = 86_400_000;
@@ -62,13 +63,13 @@ export async function cleanWorkspaceHistory(workspaceId: string, at?: Date) {
       // Retained jobs may need their exact plans for diagnosis or uncertain-outcome review.
       const previewWhere = {
         workspaceId,
-        status: { in: ["EXPIRED", "REVOKED", "STALE", "APPLIED"] },
+        status: { in: ["EXPIRED", "REVOKED", "STALE", "APPLIED", "SWITCH_ON"] },
         expiresAt: { lt: cutoff },
       };
       const previews = await tx.$queryRaw<
         { id: string }[]
       >`SELECT p.id FROM "SyncPreview" p
-        WHERE p."workspaceId" = ${workspaceId} AND p.status IN ('EXPIRED', 'REVOKED', 'STALE', 'APPLIED') AND p."expiresAt" < ${cutoff}
+        WHERE p."workspaceId" = ${workspaceId} AND p.status IN ('EXPIRED', 'REVOKED', 'STALE', 'APPLIED', 'SWITCH_ON') AND p."expiresAt" < ${cutoff}
         AND NOT EXISTS (SELECT 1 FROM "SyncJob" j WHERE j."previewId" = p.id)
         ORDER BY p."expiresAt", p.id LIMIT ${batch}`;
       counts.previews = (
@@ -142,6 +143,16 @@ export async function cleanWorkspaceHistory(workspaceId: string, at?: Date) {
           },
         })
       ).count;
+      Object.assign(
+        counts,
+        await cleanStockHistory(
+          tx,
+          workspaceId,
+          workspace.retentionDays,
+          now,
+          batch,
+        ),
+      );
       await tx.workspace.update({
         where: { id: workspaceId },
         data: { lastRetentionAt: now },

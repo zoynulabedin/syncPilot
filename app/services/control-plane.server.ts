@@ -1,4 +1,4 @@
-import { Prisma, type PrismaClient } from "@prisma/client";
+import { Prisma, type PrismaClient, type StorePair } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../db.server";
 import {
@@ -36,6 +36,32 @@ import {
   updateInstallationScopes,
 } from "./installation.server";
 import { shopifyRequest } from "./shopify-client.server";
+import {
+  OLD_PLAN_OPERATIONS,
+  WRITE_OPERATION_NAMES,
+  holdsOnLostLease,
+  isNewOperation,
+} from "../domain/job-operations";
+import {
+  locationSides,
+  otherSide,
+  shopOfSide,
+  sideOfShop,
+  type Side,
+} from "../domain/sides";
+import { cancelJobs, closeJobWork } from "./job-cleanup.server";
+import {
+  linkProduct,
+  linkVariants,
+  mappedLocations,
+  parentLink,
+  readOtherLevels,
+  readProductLink,
+  readVariant,
+  removeLocationRow,
+  removeVariantRow,
+  stopSyncing,
+} from "./product-links.server";
 
 export { DomainError } from "../domain/guards";
 type Tx = Prisma.TransactionClient;
@@ -542,13 +568,14 @@ export async function disconnectStore(actor: Actor, shop: string) {
         reason: "STORES_DISCONNECTED",
       },
     );
-    await tx.syncJob.updateMany({
-      where: {
+    await cancelJobs(
+      tx,
+      {
         workspaceId: context.workspaceId,
         status: { in: ["PENDING", "RETRY", "RUNNING", "PROCESSING"] },
       },
-      data: { status: "CANCELLED", leaseUntil: null, leaseOwner: null },
-    });
+      "STORES_DISCONNECTED",
+    );
     // Automatic plans are stored APPROVED; their writes were just cancelled.
     await tx.syncPreview.updateMany({
       where: {
@@ -741,6 +768,11 @@ export async function getMappings(
     canManage: actor.role === "OWNER",
   };
 }
+/**
+ * The location map, and the old path's mapping changes, need everything that writes
+ * stopped: no enabled policy, no running write job, and automatic sync OFF or PAUSED.
+ * Read-only jobs, an import for one, do not hold it (WP04).
+ */
 async function requirePaused(tx: Tx, workspaceId: string) {
   if (await tx.syncPolicy.count({ where: { workspaceId, enabled: true } }))
     throw new DomainError(
@@ -753,6 +785,7 @@ async function requirePaused(tx: Tx, workspaceId: string) {
       where: {
         workspaceId,
         status: { in: ["RUNNING", "PROCESSING"] },
+        operation: { in: [...WRITE_OPERATION_NAMES] },
         leaseUntil: { gt: await databaseNow(tx) },
       },
     })
@@ -760,6 +793,24 @@ async function requirePaused(tx: Tx, workspaceId: string) {
     throw new DomainError(
       "JOB_RUNNING",
       "Wait for the running job to finish before changing mappings.",
+      409,
+    );
+  const pairs = await tx.storePair.findMany({
+    where: { workspaceId, status: "VERIFIED" },
+    select: { id: true },
+  });
+  if (
+    await tx.pairAutomation.count({
+      where: {
+        workspaceId,
+        storePairId: { in: pairs.map((pair) => pair.id) },
+        status: { notIn: ["OFF", "PAUSED"] },
+      },
+    })
+  )
+    throw new DomainError(
+      "PAUSE_REQUIRED",
+      "Pause automatic sync before changing the location map.",
       409,
     );
 }
@@ -786,12 +837,14 @@ async function invalidatePlans(
     },
     data: { status: "STALE" },
   });
+  // Only the old plan path's jobs: the new operations re-check link state themselves,
+  // so a mapping change never cancels them.
   await tx.syncJob.updateMany({
     where: {
       workspaceId,
       ...(policyId ? { policyId } : {}),
       status: { in: ["PENDING", "RETRY"] },
-      operation: { in: ["APPLY_PREVIEW", "AUTO_PREVIEW"] },
+      operation: { in: [...OLD_PLAN_OPERATIONS] },
     },
     data: {
       status: "CANCELLED",
@@ -799,18 +852,26 @@ async function invalidatePlans(
     },
   });
 }
+const mappingInput = z
+  .object({
+    kind: z.enum(["PRODUCT", "VARIANT", "LOCATION"]),
+    sourceShop: z.string(),
+    targetShop: z.string(),
+    sourceGid: z.string().max(150),
+    targetGid: z.string().max(150),
+    // Which store's values win, for product fields and for stock (5.1 item 4).
+    winner: z.string().max(100).optional(),
+  })
+  .strict();
+/**
+ * Links two products or two variants by hand, or maps two locations. Product and
+ * variant rows take the per-link path: no global pause and no import is needed, both
+ * stores are read live with their own tokens, rows are stored in pair orientation,
+ * and keys open SEEDING with the owner's winner (WPAS-v2 5.1 item 4 and 4.4).
+ */
 export async function saveMapping(actor: Actor, input: unknown) {
   requireOwner(actor);
-  const data = z
-    .object({
-      kind: z.enum(["PRODUCT", "VARIANT", "LOCATION"]),
-      sourceShop: z.string(),
-      targetShop: z.string(),
-      sourceGid: z.string().max(150),
-      targetGid: z.string().max(150),
-    })
-    .strict()
-    .parse(input);
+  const data = mappingInput.parse(input);
   const sourceShop = normalizeShop(data.sourceShop),
     targetShop = normalizeShop(data.targetShop);
   if (sourceShop === targetShop)
@@ -818,193 +879,18 @@ export async function saveMapping(actor: Actor, input: unknown) {
       "SAME_STORE",
       "Mappings must connect different stores.",
     );
-  validateGid(
-    data.sourceGid,
+  const resource =
     data.kind === "PRODUCT"
       ? "Product"
       : data.kind === "VARIANT"
         ? "ProductVariant"
-        : "Location",
-  );
-  validateGid(
-    data.targetGid,
-    data.kind === "PRODUCT"
-      ? "Product"
-      : data.kind === "VARIANT"
-        ? "ProductVariant"
-        : "Location",
-  );
+        : "Location";
+  validateGid(data.sourceGid, resource);
+  validateGid(data.targetGid, resource);
   try {
-    return await serial(async (tx) => {
-      const context = await requirePairAccess(actor, sourceShop, tx);
-      await requirePairAccess(actor, targetShop, tx);
-      await requirePaused(tx, context.workspaceId);
-      const common = {
-        workspaceId: context.workspaceId,
-        sourceShopDomain: sourceShop,
-        targetShopDomain: targetShop,
-        verifiedAt: new Date(),
-      };
-      let mapping;
-      if (data.kind === "PRODUCT") {
-        const source = await tx.productSnapshot.findUnique({
-          where: {
-            shopDomain_productGid: {
-              shopDomain: sourceShop,
-              productGid: data.sourceGid,
-            },
-          },
-        });
-        const target = await tx.productSnapshot.findUnique({
-          where: {
-            shopDomain_productGid: {
-              shopDomain: targetShop,
-              productGid: data.targetGid,
-            },
-          },
-        });
-        if (!source || !target)
-          throw new DomainError(
-            "IMPORT_REQUIRED",
-            "Import both products before verifying a mapping.",
-            409,
-          );
-        mapping = await tx.productMapping.upsert({
-          where: {
-            sourceShopDomain_sourceProductGid_targetShopDomain: {
-              sourceShopDomain: sourceShop,
-              sourceProductGid: data.sourceGid,
-              targetShopDomain: targetShop,
-            },
-          },
-          create: {
-            ...common,
-            sourceProductGid: data.sourceGid,
-            targetProductGid: data.targetGid,
-          },
-          update: {
-            workspaceId: context.workspaceId,
-            targetProductGid: data.targetGid,
-            verifiedAt: new Date(),
-          },
-        });
-      } else if (data.kind === "VARIANT") {
-        const source = await tx.variantSnapshot.findUnique({
-          where: {
-            shopDomain_variantGid: {
-              shopDomain: sourceShop,
-              variantGid: data.sourceGid,
-            },
-          },
-        });
-        const target = await tx.variantSnapshot.findUnique({
-          where: {
-            shopDomain_variantGid: {
-              shopDomain: targetShop,
-              variantGid: data.targetGid,
-            },
-          },
-        });
-        if (!source || !target)
-          throw new DomainError(
-            "IMPORT_REQUIRED",
-            "Import both variants before verifying a mapping.",
-            409,
-          );
-        const productMapping = await tx.productMapping.findFirst({
-          where: {
-            workspaceId: context.workspaceId,
-            sourceShopDomain: sourceShop,
-            targetShopDomain: targetShop,
-            sourceProductGid: source.productGid,
-            targetProductGid: target.productGid,
-            verifiedAt: { not: null },
-          },
-        });
-        if (!productMapping)
-          throw new DomainError(
-            "PRODUCT_MAPPING_REQUIRED",
-            "Verify the parent product mapping before mapping its variants.",
-            409,
-          );
-        mapping = await tx.variantMapping.upsert({
-          where: {
-            sourceShopDomain_sourceVariantGid_targetShopDomain: {
-              sourceShopDomain: sourceShop,
-              sourceVariantGid: data.sourceGid,
-              targetShopDomain: targetShop,
-            },
-          },
-          create: {
-            ...common,
-            sourceVariantGid: data.sourceGid,
-            targetVariantGid: data.targetGid,
-            sourceInventoryGid: source.inventoryItemGid,
-            targetInventoryGid: target.inventoryItemGid,
-          },
-          update: {
-            workspaceId: context.workspaceId,
-            targetVariantGid: data.targetGid,
-            sourceInventoryGid: source.inventoryItemGid,
-            targetInventoryGid: target.inventoryItemGid,
-            verifiedAt: new Date(),
-          },
-        });
-      } else {
-        const source = await tx.locationSnapshot.findUnique({
-          where: {
-            shopDomain_locationGid: {
-              shopDomain: sourceShop,
-              locationGid: data.sourceGid,
-            },
-          },
-        });
-        const target = await tx.locationSnapshot.findUnique({
-          where: {
-            shopDomain_locationGid: {
-              shopDomain: targetShop,
-              locationGid: data.targetGid,
-            },
-          },
-        });
-        if (!source?.isActive || !target?.isActive)
-          throw new DomainError(
-            "LOCATION_INACTIVE",
-            "Both locations must be imported and active.",
-            409,
-          );
-        mapping = await tx.locationMapping.upsert({
-          where: {
-            sourceShopDomain_sourceLocationGid_targetShopDomain: {
-              sourceShopDomain: sourceShop,
-              sourceLocationGid: data.sourceGid,
-              targetShopDomain: targetShop,
-            },
-          },
-          create: {
-            ...common,
-            sourceLocationGid: data.sourceGid,
-            targetLocationGid: data.targetGid,
-          },
-          update: {
-            workspaceId: context.workspaceId,
-            targetLocationGid: data.targetGid,
-            verifiedAt: new Date(),
-          },
-        });
-      }
-      await invalidatePlans(tx, actor, context.workspaceId);
-      await audit(
-        tx,
-        actor,
-        "MAPPING_VERIFIED",
-        `${data.kind}Mapping`,
-        mapping.id,
-        context.workspaceId,
-        data,
-      );
-      return mapping;
-    });
+    if (data.kind === "LOCATION")
+      return await saveLocationMapping(actor, data, sourceShop, targetShop);
+    return await saveLink(actor, data, sourceShop, targetShop);
   } catch (error) {
     if (
       error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -1018,6 +904,242 @@ export async function saveMapping(actor: Actor, input: unknown) {
     throw error;
   }
 }
+async function saveLink(
+  actor: Actor,
+  data: z.infer<typeof mappingInput>,
+  sourceShop: string,
+  targetShop: string,
+) {
+  const context = await requirePairAccess(actor, sourceShop);
+  await requirePairAccess(actor, targetShop);
+  const { pair, workspaceId } = context;
+  if (!data.winner)
+    throw new DomainError(
+      "WINNER_REQUIRED",
+      "Choose which store's values win for this link.",
+    );
+  const winnerShop = normalizeShop(data.winner);
+  if (winnerShop !== sourceShop && winnerShop !== targetShop)
+    throw new DomainError(
+      "WINNER_REQUIRED",
+      "The winning store must be one of the two linked stores.",
+    );
+  const gids = {
+    [sideOfShop(pair, sourceShop)]: data.sourceGid,
+    [sideOfShop(pair, targetShop)]: data.targetGid,
+  } as Record<Side, string>;
+  const winner = sideOfShop(pair, winnerShop);
+  // Every Shopify read happens before the transaction, each with its own store's token.
+  const prepared =
+    data.kind === "PRODUCT"
+      ? {
+          kind: "PRODUCT" as const,
+          reads: await readProductLink(pair, workspaceId, gids, winner, prisma),
+        }
+      : {
+          kind: "VARIANT" as const,
+          ...(await readVariantLink(pair, workspaceId, gids, winner)),
+        };
+  return serial(async (tx) => {
+    const current = await requirePairAccess(actor, sourceShop, tx);
+    await requirePairAccess(actor, targetShop, tx);
+    if (current.pair.id !== pair.id)
+      throw new DomainError(
+        "INSTALLATION_CHANGED",
+        "The store pair changed. Try again.",
+        409,
+      );
+    const now = await databaseNow(tx);
+    let mapping: { id: string };
+    let details: Record<string, unknown>;
+    if (prepared.kind === "PRODUCT") {
+      const result = await linkProduct(
+        tx,
+        { workspaceId, pair, gids, winner, reads: prepared.reads },
+        now,
+      );
+      mapping = result.link;
+      details = { variants: result.variants, keys: result.keys };
+    } else {
+      const link = await parentLink(tx, workspaceId, pair, prepared.products);
+      if (!link)
+        throw new DomainError(
+          "PRODUCT_MAPPING_REQUIRED",
+          "Link the parent products before linking their variants.",
+          409,
+        );
+      const result = await linkVariants(
+        tx,
+        {
+          workspaceId,
+          pair,
+          link,
+          winner,
+          pairs: [prepared.variants],
+          levels: prepared.levels,
+          locationsRead: prepared.locations,
+        },
+        now,
+      );
+      mapping = await tx.variantMapping.findFirstOrThrow({
+        where: {
+          workspaceId,
+          productMappingId: link.id,
+          sourceShopDomain: pair.sourceShop,
+          sourceVariantGid: prepared.variants.A.id,
+        },
+      });
+      details = { keys: result.keys };
+    }
+    await invalidatePlans(tx, actor, workspaceId);
+    await audit(
+      tx,
+      actor,
+      "MAPPING_VERIFIED",
+      `${data.kind}Mapping`,
+      mapping.id,
+      workspaceId,
+      { ...data, winner: winnerShop, ...details },
+    );
+    return mapping;
+  });
+}
+async function readVariantLink(
+  pair: StorePair,
+  workspaceId: string,
+  gids: Record<Side, string>,
+  winner: Side,
+) {
+  const [a, b] = await Promise.all([
+    readVariant(pair.sourceShop, gids.A),
+    readVariant(pair.targetShop, gids.B),
+  ]);
+  if (!a || !b)
+    throw new DomainError(
+      "PRODUCT_NOT_FOUND",
+      `That variant no longer exists in ${!a ? pair.sourceShop : pair.targetShop}.`,
+      409,
+    );
+  const variants = { A: a, B: b };
+  const locations = await mappedLocations(prisma, workspaceId, pair);
+  const levels = await readOtherLevels(
+    pair,
+    otherSide(winner),
+    [variants],
+    locations,
+  );
+  return {
+    variants,
+    products: { A: a.product.id, B: b.product.id },
+    levels,
+    locations,
+  };
+}
+/**
+ * Location rows are stored in pair orientation, and a location a row already maps, in
+ * either orientation, is refused: remove that mapping first, with the pair paused.
+ */
+async function saveLocationMapping(
+  actor: Actor,
+  data: z.infer<typeof mappingInput>,
+  sourceShop: string,
+  targetShop: string,
+) {
+  return serial(async (tx) => {
+    const context = await requirePairAccess(actor, sourceShop, tx);
+    await requirePairAccess(actor, targetShop, tx);
+    await requirePaused(tx, context.workspaceId);
+    const { pair } = context;
+    const [source, target] = await Promise.all([
+      tx.locationSnapshot.findUnique({
+        where: {
+          shopDomain_locationGid: {
+            shopDomain: sourceShop,
+            locationGid: data.sourceGid,
+          },
+        },
+      }),
+      tx.locationSnapshot.findUnique({
+        where: {
+          shopDomain_locationGid: {
+            shopDomain: targetShop,
+            locationGid: data.targetGid,
+          },
+        },
+      }),
+    ]);
+    if (!source?.isActive || !target?.isActive)
+      throw new DomainError(
+        "LOCATION_INACTIVE",
+        "Both locations must be imported and active.",
+        409,
+      );
+    const locations = {
+      [sideOfShop(pair, sourceShop)]: data.sourceGid,
+      [sideOfShop(pair, targetShop)]: data.targetGid,
+    } as Record<Side, string>;
+    const held = await tx.locationMapping.findMany({
+      where: {
+        workspaceId: context.workspaceId,
+        OR: (["A", "B"] as const).flatMap((side) => [
+          {
+            sourceShopDomain: shopOfSide(pair, side),
+            sourceLocationGid: locations[side],
+          },
+          {
+            targetShopDomain: shopOfSide(pair, side),
+            targetLocationGid: locations[side],
+          },
+        ]),
+      },
+    });
+    const same =
+      held.length === 1 &&
+      (() => {
+        const sides = locationSides(held[0], pair);
+        return (
+          sides.A.locationGid === locations.A &&
+          sides.B.locationGid === locations.B
+        );
+      })();
+    if (held.length && !same)
+      throw new DomainError(
+        "MAPPING_COLLISION",
+        "That location is already mapped. Remove its mapping first.",
+        409,
+      );
+    const columns = {
+      workspaceId: context.workspaceId,
+      sourceShopDomain: pair.sourceShop,
+      sourceLocationGid: locations.A,
+      targetShopDomain: pair.targetShop,
+      targetLocationGid: locations.B,
+      verifiedAt: new Date(),
+    };
+    const mapping = same
+      ? await tx.locationMapping.update({
+          where: { id: held[0].id },
+          data: columns,
+        })
+      : await tx.locationMapping.create({ data: columns });
+    await invalidatePlans(tx, actor, context.workspaceId);
+    await audit(
+      tx,
+      actor,
+      "MAPPING_VERIFIED",
+      "LOCATIONMapping",
+      mapping.id,
+      context.workspaceId,
+      data,
+    );
+    return mapping;
+  });
+}
+/**
+ * PRODUCT is "Stop syncing this product": the row stays, its variant rows and keys
+ * retire, and linking it again reuses the row. VARIANT removes one variant row, with
+ * its keys. A location row goes only with the pair paused, after its keys retire.
+ */
 export async function deleteMapping(actor: Actor, input: unknown) {
   requireOwner(actor);
   const data = z
@@ -1029,16 +1151,26 @@ export async function deleteMapping(actor: Actor, input: unknown) {
     .parse(input);
   return serial(async (tx) => {
     const context = await requireWorkspace(actor, tx);
-    await requirePaused(tx, context.workspaceId);
     const where = { id: data.id, workspaceId: context.workspaceId };
-    const removed =
-      data.kind === "PRODUCT"
-        ? await tx.productMapping.deleteMany({ where })
-        : data.kind === "VARIANT"
-          ? await tx.variantMapping.deleteMany({ where })
-          : await tx.locationMapping.deleteMany({ where });
-    if (!removed.count)
-      throw new DomainError("MAPPING_NOT_FOUND", "Mapping not found.", 404);
+    const now = await databaseNow(tx);
+    let details: Record<string, unknown> | undefined;
+    if (data.kind === "PRODUCT") {
+      const link = await tx.productMapping.findFirst({ where });
+      if (!link)
+        throw new DomainError("MAPPING_NOT_FOUND", "Mapping not found.", 404);
+      details = await stopSyncing(tx, link, now);
+    } else if (data.kind === "VARIANT") {
+      const row = await tx.variantMapping.findFirst({ where });
+      if (!row)
+        throw new DomainError("MAPPING_NOT_FOUND", "Mapping not found.", 404);
+      await removeVariantRow(tx, row.id, now);
+    } else {
+      const row = await tx.locationMapping.findFirst({ where });
+      if (!row)
+        throw new DomainError("MAPPING_NOT_FOUND", "Mapping not found.", 404);
+      await requirePaused(tx, context.workspaceId);
+      await removeLocationRow(tx, row.id, now);
+    }
     await invalidatePlans(tx, actor, context.workspaceId);
     await audit(
       tx,
@@ -1047,6 +1179,7 @@ export async function deleteMapping(actor: Actor, input: unknown) {
       `${data.kind}Mapping`,
       data.id,
       context.workspaceId,
+      details,
     );
     return { removed: true };
   });
@@ -1617,13 +1750,17 @@ export async function retryJob(actor: Actor, jobId: string) {
   requireOwner(actor);
   return serial(async (tx) => {
     const job = await ownedJob(actor, jobId, tx);
-    if (!["FAILED", "DEAD_LETTER", "RETRY"].includes(job.status))
+    // The two-way sync's operations re-check state, so a cancelled one may run again.
+    const retryable = isNewOperation(job.operation)
+      ? ["FAILED", "DEAD_LETTER", "RETRY", "CANCELLED"]
+      : ["FAILED", "DEAD_LETTER", "RETRY"];
+    if (!retryable.includes(job.status))
       throw new DomainError(
         "JOB_NOT_RETRYABLE",
         "Only failed jobs with a known safe outcome can be retried.",
         409,
       );
-    if (job.operation === "APPLY_PREVIEW")
+    if (holdsOnLostLease(job.operation))
       throw new DomainError(
         "FRESH_PREVIEW_REQUIRED",
         "Create a fresh preview to retry a write safely. An old write approval cannot be replayed.",
@@ -1665,6 +1802,7 @@ export async function cancelJob(actor: Actor, jobId: string) {
       where: { id: job.id },
       data: { status: "CANCELLED", leaseUntil: null, leaseOwner: null },
     });
+    await closeJobWork(tx, [job], "CANCELLED");
     if (job.previewId)
       await tx.syncPreview.updateMany({
         where: {

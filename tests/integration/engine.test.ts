@@ -21,10 +21,10 @@ import {
 } from "../../app/services/catalog.server";
 import {
   buildPreview,
-  dispatchInbox,
   runWorkerOnce,
   scheduleReconciliations,
 } from "../../app/services/sync-engine.server";
+import { runIntakeOnce } from "../../app/services/intake.server";
 import { readDatabaseClock } from "../../app/services/database-clock.server";
 import { recordVerifiedWebhook } from "../../app/services/webhook-inbox.server";
 import {
@@ -264,6 +264,7 @@ async function pairFixture(inventory = false) {
       sourceProductGid: from.id,
       targetProductGid: to.id,
       verifiedAt,
+      linkKey: `link-${from.id}-${to.id}-${Math.random()}`,
     },
   });
   await prisma.variantMapping.create({
@@ -592,7 +593,7 @@ integration("durable synchronization PostgreSQL worker", () => {
       ],
     });
   });
-  it("deduplicates delivery receipts and atomically dispatches one durable job", async () => {
+  it("deduplicates delivery receipts, and intake decides each one once and queues no job", async () => {
     const shop = await ownShop();
     const request = new Request(
       "https://fixture.invalid/webhooks/products/update",
@@ -606,12 +607,12 @@ integration("durable synchronization PostgreSQL worker", () => {
     const two = duplicates[0];
     expect(new Set(duplicates.map((row) => row.id))).toEqual(new Set([one.id]));
     expect(one.id).toBe(two.id);
-    await Promise.all([dispatchInbox(), dispatchInbox()]);
-    expect(await prisma.syncJob.count({ where: { eventId: one.id } })).toBe(1);
+    await Promise.all([runIntakeOnce(), runIntakeOnce()]);
+    expect(await prisma.syncJob.count({ where: { eventId: one.id } })).toBe(0);
+    // An unpaired store no longer imports on every delivery.
     expect(
-      (await prisma.webhookEvent.findUniqueOrThrow({ where: { id: one.id } }))
-        .status,
-    ).toBe("DISPATCHED");
+      await prisma.webhookEvent.findUniqueOrThrow({ where: { id: one.id } }),
+    ).toMatchObject({ status: "IGNORED", outcome: "NOT_SYNCING", attempts: 1 });
     expect(api.request).not.toHaveBeenCalled();
     await expect(
       recordVerifiedWebhook(
@@ -621,7 +622,7 @@ integration("durable synchronization PostgreSQL worker", () => {
       ),
     ).rejects.toMatchObject({ status: 400 });
   });
-  it("never dispatches a cross-store refresh for an uninstalled shop", async () => {
+  it("ignores a delivery for an uninstalled shop and queues nothing", async () => {
     const shop = await ownShop();
     await prisma.shopConnection.update({
       where: { shopDomain: shop },
@@ -635,14 +636,17 @@ integration("durable synchronization PostgreSQL worker", () => {
       "PRODUCTS_UPDATE",
       "100",
     );
-    await dispatchInbox();
+    await runIntakeOnce();
     expect(await prisma.syncJob.count({ where: { eventId: event.id } })).toBe(
       0,
     );
     expect(
-      (await prisma.webhookEvent.findUniqueOrThrow({ where: { id: event.id } }))
-        .status,
-    ).toBe("IGNORED");
+      await prisma.webhookEvent.findUniqueOrThrow({ where: { id: event.id } }),
+    ).toMatchObject({
+      status: "IGNORED",
+      outcome: "UNINSTALLED",
+      lastError: "UNINSTALLED",
+    });
   });
   it("imports every product/variant page, inventory location and resumes a persisted checkpoint", async () => {
     const shop = await ownShop(),
@@ -1374,6 +1378,36 @@ integration("durable synchronization PostgreSQL worker", () => {
       }),
     ).toBe(1);
   });
+  it("still applies an approved plan through the old path on a pair whose automation is OFF, and leaves it queued while automation is on", async () => {
+    const f = await pairFixture();
+    const pair = await prisma.storePair.findFirstOrThrow({
+      where: { workspaceId: f.workspace.id },
+    });
+    const automation = await prisma.pairAutomation.create({
+      data: {
+        workspaceId: f.workspace.id,
+        storePairId: pair.id,
+        status: "ON",
+        limits: {},
+      },
+    });
+    process.env.SYNC_WRITE_ENABLED = "true";
+    api.request.mockImplementation(liveApi(f));
+    await runWorkerOnce(`old-path-${sequence}`);
+    expect(
+      await prisma.syncJob.findUniqueOrThrow({ where: { id: f.job.id } }),
+    ).toMatchObject({ status: "PENDING", attempts: 0 });
+    await prisma.pairAutomation.update({
+      where: { id: automation.id },
+      data: { status: "OFF" },
+    });
+    await runWorkerOnce(`old-path-${sequence}`);
+    expect(
+      (await prisma.syncJob.findUniqueOrThrow({ where: { id: f.job.id } }))
+        .status,
+    ).toBe("SUCCEEDED");
+    expect(f.target.products[0].title).toBe("Master title");
+  });
   it("holds an inventory CAS race with a stable idempotency key and never overwrites the concurrent sale", async () => {
     const f = await pairFixture(true);
     process.env.SYNC_WRITE_ENABLED = "true";
@@ -1517,243 +1551,73 @@ integration("durable synchronization PostgreSQL worker", () => {
     );
     expect(api.request).not.toHaveBeenCalled();
   });
-  describe("webhook events and the comparisons they queue", () => {
-    const eventFixture = async () => {
-      const f = await pairFixture();
-      // Only the deliveries under test should be claimable.
-      await prisma.syncJob.update({
-        where: { id: f.job.id },
-        data: { status: "CANCELLED" },
-      });
-      const live = liveApi(f);
-      const handler = async (
-        shop: string,
-        doc: string,
-        variables: Record<string, unknown> = {},
-      ) => {
-        const catalog = shop === f.sourceShop ? f.source : f.target;
-        return /SyncPilot(Products|Variants|Locations|InventoryLevels)\b/.test(
-          doc,
-        )
-          ? catalogApi(catalog.products, catalog.variants)(shop, doc, variables)
-          : live(shop, doc, variables);
-      };
-      api.request.mockImplementation(handler);
-      return { ...f, handler };
-    };
-    const deliver = (
-      shop: string,
-      topic: string,
-      resourceId: string,
-      id = `${topic}-${++sequence}`,
-    ) =>
+  describe("webhook deliveries on the old path", () => {
+    const deliver = (shop: string, topic: string, resourceId: string) =>
       recordVerifiedWebhook(
         new Request("https://fixture.invalid", {
-          headers: { "x-shopify-webhook-id": id },
+          headers: { "x-shopify-webhook-id": `${topic}-${++sequence}` },
         }),
         shop,
         topic,
         resourceId,
       );
-    const event = (id: string) =>
-      prisma.webhookEvent.findUniqueOrThrow({ where: { id } });
-    const comparisons = (policyId: string) =>
-      prisma.syncJob.findMany({
-        where: { policyId, operation: "RECONCILE" },
-        orderBy: { createdAt: "asc" },
-      });
-    /** Claims and runs every job that is currently due. */
-    async function drain() {
-      for (let i = 0; i < 25; i++) {
-        await dispatchInbox();
-        const result = await runWorkerOnce(`event-worker-${sequence}`);
-        if (!result.processed) return;
-      }
-      throw new Error("The queue did not drain");
-    }
 
-    it("leaves a processed event alone when the comparison it queued fails, and through the retry", async () => {
-      const f = await eventFixture();
-      const delivered = await deliver(f.sourceShop, "PRODUCTS_UPDATE", "100");
-      const throttled = async (
-        shop: string,
-        doc: string,
-        variables?: Record<string, unknown>,
-      ) => {
-        if (doc.includes("SyncPilotResources"))
-          throw new SyncError("THROTTLED", "Slow down.", true);
-        return f.handler(shop, doc, variables);
-      };
-      api.request.mockImplementation(throttled);
-      await dispatchInbox();
-      await runWorkerOnce("event-worker");
-      expect(await event(delivered.id)).toMatchObject({
-        status: "PROCESSED",
-        lastError: null,
-      });
-      await runWorkerOnce("event-worker");
-      const [comparison] = await comparisons(f.policy.id);
-      expect(comparison).toMatchObject({
-        status: "RETRY",
-        eventId: delivered.id,
-      });
-      expect(await event(delivered.id)).toMatchObject({
-        status: "PROCESSED",
-        lastError: null,
-      });
-      // The retry succeeds and nothing has to restore the event.
-      api.request.mockImplementation(f.handler);
+    it("no longer refresh or compare: a pair whose automation is OFF, or absent, is not syncing", async () => {
+      const f = await pairFixture();
       await prisma.syncJob.update({
-        where: { id: comparison.id },
-        data: { availableAt: new Date("2000-01-01") },
+        where: { id: f.job.id },
+        data: { status: "CANCELLED" },
       });
-      await runWorkerOnce("event-worker");
+      const off = await deliver(
+        f.sourceShop,
+        "PRODUCTS_UPDATE",
+        gid("Product", 100),
+      );
+      await prisma.pairAutomation.create({
+        data: {
+          workspaceId: f.workspace.id,
+          storePairId: (
+            await prisma.storePair.findFirstOrThrow({
+              where: { workspaceId: f.workspace.id },
+            })
+          ).id,
+          limits: {},
+        },
+      });
+      const stock = await deliver(
+        f.targetShop,
+        "INVENTORY_LEVELS_UPDATE",
+        gid("InventoryItem", 210),
+      );
+      while ((await runIntakeOnce()).processed);
+      for (const id of [off.id, stock.id])
+        expect(
+          await prisma.webhookEvent.findUniqueOrThrow({ where: { id } }),
+        ).toMatchObject({ status: "IGNORED", outcome: "NOT_SYNCING" });
       expect(
-        (
-          await prisma.syncJob.findUniqueOrThrow({
-            where: { id: comparison.id },
-          })
-        ).status,
-      ).toBe("SUCCEEDED");
-      expect((await event(delivered.id)).status).toBe("PROCESSED");
-      // A comparison that dead-letters does not mark the import failed either.
-      api.request.mockImplementation(async (shop, doc, variables) => {
-        if (doc.includes("SyncPilotResources"))
-          throw new SyncError("AUTH_FAILURE", "Reconnect the store.");
-        return f.handler(shop, doc, variables);
-      });
-      const second = await deliver(f.sourceShop, "PRODUCTS_UPDATE", "100");
-      await drain();
-      const latest = (await comparisons(f.policy.id)).at(-1)!;
-      expect(latest).toMatchObject({
-        status: "DEAD_LETTER",
-        eventId: second.id,
-      });
-      expect(await event(second.id)).toMatchObject({
-        status: "PROCESSED",
-        lastError: null,
-      });
-    });
-
-    it("still reports a failed refresh on its event, and clears it when a retry succeeds", async () => {
-      const f = await eventFixture();
-      const delivered = await deliver(f.sourceShop, "PRODUCTS_UPDATE", "100");
-      api.request.mockImplementation(async (shop, doc, variables) => {
-        if (doc.includes("SyncPilotProducts"))
-          throw new SyncError("THROTTLED", "Slow down.", true);
-        return f.handler(shop, doc, variables);
-      });
-      await dispatchInbox();
-      await runWorkerOnce("event-worker");
-      expect(await event(delivered.id)).toMatchObject({
-        status: "DISPATCHED",
-        lastError: "THROTTLED: Slow down.",
-      });
-      api.request.mockImplementation(f.handler);
-      await prisma.syncJob.updateMany({
-        where: { eventId: delivered.id, operation: "WEBHOOK_REFRESH" },
-        data: { availableAt: new Date("2000-01-01") },
-      });
-      await runWorkerOnce("event-worker");
-      expect(await event(delivered.id)).toMatchObject({
-        status: "PROCESSED",
-        lastError: null,
-      });
-    });
-
-    it("compares a destination edit on a mapped product against the source, and only reports it", async () => {
-      const f = await eventFixture();
-      await deliver(f.targetShop, "PRODUCTS_UPDATE", "200");
-      await drain();
-      const [comparison] = await comparisons(f.policy.id);
-      expect(comparison).toMatchObject({
-        status: "SUCCEEDED",
-        sourceShop: f.sourceShop,
-        targetShop: f.targetShop,
-      });
-      const run = await prisma.reconciliationRun.findFirstOrThrow({
-        where: { policyId: f.policy.id },
-        orderBy: { startedAt: "desc" },
-      });
-      expect(run).toMatchObject({ status: "COMPLETED", drifted: 1 });
-      expect(
-        await prisma.syncPreview.count({
+        await prisma.syncJob.count({
           where: {
-            policyId: f.policy.id,
-            status: "PENDING",
-            createdBy: "system",
+            workspaceId: f.workspace.id,
+            status: { in: ["PENDING", "RETRY", "RUNNING"] },
           },
         }),
-      ).toBe(1);
-      for (const [, doc] of api.request.mock.calls)
-        expect(String(doc)).not.toMatch(/mutation/);
-    });
-
-    it("finds nothing to report when the destination event is the app's own write", async () => {
-      const f = await eventFixture();
-      f.target.products[0].title = f.source.products[0].title;
-      await deliver(f.targetShop, "PRODUCTS_UPDATE", "200");
-      await drain();
-      const run = await prisma.reconciliationRun.findFirstOrThrow({
-        where: { policyId: f.policy.id },
-        orderBy: { startedAt: "desc" },
-      });
-      expect(run).toMatchObject({ status: "COMPLETED", total: 0, drifted: 0 });
+      ).toBe(0);
       expect(
-        await prisma.syncPreview.count({
-          where: { policyId: f.policy.id, createdBy: "system" },
+        await prisma.catalogSnapshot.count({
+          where: {
+            shopDomain: { in: [f.sourceShop, f.targetShop] },
+            status: "QUEUED",
+          },
         }),
       ).toBe(0);
-    });
-
-    it("skips destination events that cannot change what the policy owns", async () => {
-      const f = await eventFixture();
-      await deliver(f.targetShop, "PRODUCTS_UPDATE", "999");
-      // This policy does not sync stock.
-      await deliver(f.targetShop, "INVENTORY_LEVELS_UPDATE", "210");
-      await drain();
-      expect(await comparisons(f.policy.id)).toHaveLength(0);
-      await prisma.syncPolicy.update({
-        where: { id: f.policy.id },
-        data: { syncInventory: true },
-      });
-      await deliver(f.targetShop, "INVENTORY_LEVELS_UPDATE", "999");
-      await drain();
-      expect(await comparisons(f.policy.id)).toHaveLength(0);
-      await deliver(f.targetShop, "INVENTORY_LEVELS_UPDATE", "210");
-      await drain();
-      expect(await comparisons(f.policy.id)).toHaveLength(1);
-    });
-
-    it("keeps one comparison waiting per policy, because it reads live state when it runs", async () => {
-      const f = await eventFixture();
-      for (let i = 0; i < 3; i++)
-        await deliver(f.sourceShop, "PRODUCTS_UPDATE", "100");
-      await dispatchInbox();
-      // Only the refresh jobs run; the comparison they queue stays waiting.
-      await prisma.syncJob.updateMany({
-        where: { operation: "RECONCILE" },
-        data: { availableAt: await fromDatabase(MINUTE) },
-      });
-      for (let i = 0; i < 3; i++) {
-        await runWorkerOnce("event-worker");
-        await prisma.syncJob.updateMany({
-          where: { operation: "RECONCILE", status: "PENDING" },
-          data: { availableAt: await fromDatabase(MINUTE) },
-        });
-      }
-      const waiting = await comparisons(f.policy.id);
-      expect(waiting).toHaveLength(1);
-      expect(waiting[0].status).toBe("PENDING");
-      // Once it has started, the next change needs its own comparison.
-      await prisma.syncJob.update({
-        where: { id: waiting[0].id },
-        data: { availableAt: new Date("2000-01-01") },
-      });
-      await runWorkerOnce("event-worker");
-      await deliver(f.sourceShop, "PRODUCTS_UPDATE", "100");
-      await drain();
-      expect(await comparisons(f.policy.id)).toHaveLength(2);
+      expect(api.request).not.toHaveBeenCalled();
+      // The old path's scheduled comparison still runs, and only reports.
+      expect(await scheduleReconciliations()).toBeGreaterThanOrEqual(1);
+      expect(
+        await prisma.syncJob.count({
+          where: { policyId: f.policy.id, operation: "RECONCILE" },
+        }),
+      ).toBe(1);
     });
 
     it("stores the merchant-action correlation with the receipt", async () => {

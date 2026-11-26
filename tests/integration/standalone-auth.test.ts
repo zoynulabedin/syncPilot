@@ -4245,7 +4245,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
           offlineExecutor(shop),
         ]);
         await until(() => refreshesPresented().length);
-        await until(tokenLockWaiters);
+        // In one process the second shares the first's refresh; it queues for nothing.
+        expect(await tokenLockWaiters()).toBe(0);
         expect(refreshesPresented()).toHaveLength(1);
         answer.release(stub.json(rotated));
         const executors = await both;
@@ -4277,22 +4278,41 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         expect(await workerRefreshToken(a.shop)).toBe(rotatedA.refresh_token);
       });
 
-      it("the next in line tries for itself after a failure, one at a time and with the same token", async () => {
+      it("eight calls at expiry make one token request, through one lock transaction", async () => {
+        const { shop } = await signIn();
+        await due(shop);
+        const rotated = offlineGrant();
+        const answer = held<Response>();
+        stub.refresh = () => answer.answer;
+        const transactions = vi.spyOn(prisma, "$transaction");
+        try {
+          const all = Promise.all(
+            Array.from({ length: 8 }, () => offlineExecutor(shop)),
+          );
+          await until(() => refreshesPresented().length);
+          answer.release(stub.json(rotated));
+          const executors = await all;
+          expect(refreshesPresented()).toHaveLength(1);
+          expect(transactions).toHaveBeenCalledTimes(1);
+          for (const execute of executors) {
+            await execute(INSTALLATION_CHECK_QUERY, {});
+            expect(stub.outbound.at(-1)?.token).toBe(rotated.access_token);
+          }
+        } finally {
+          transactions.mockRestore();
+        }
+      });
+
+      it("two calls in one process share a failed refresh, and the next call tries for itself with the same token", async () => {
         const { shop } = await signIn();
         await due(shop);
         const refreshToken = await workerRefreshToken(shop);
         const rotated = offlineGrant();
         let calls = 0;
-        let running = 0;
-        let mostRunning = 0;
         stub.refresh = async () => {
           calls += 1;
-          const call = calls;
-          running += 1;
-          mostRunning = Math.max(mostRunning, running);
           await pause(50);
-          running -= 1;
-          return call === 1
+          return calls === 1
             ? stub.json({ errors: "unavailable" }, 503)
             : stub.json(rotated);
         };
@@ -4300,20 +4320,20 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
           offlineExecutor(shop),
           offlineExecutor(shop),
         ]);
-        expect(mostRunning).toBe(1);
+        expect(outcomes.map(({ status }) => status)).toEqual([
+          "rejected",
+          "rejected",
+        ]);
+        for (const outcome of outcomes)
+          expect((outcome as PromiseRejectedResult).reason).toMatchObject({
+            code: "NETWORK_TIMEOUT",
+            retryable: true,
+          });
+        await offlineExecutor(shop);
         expect(refreshesPresented().map((body) => body.refresh_token)).toEqual([
           refreshToken,
           refreshToken,
         ]);
-        expect(outcomes.map(({ status }) => status).sort()).toEqual([
-          "fulfilled",
-          "rejected",
-        ]);
-        const failed = outcomes.find(({ status }) => status === "rejected");
-        expect((failed as PromiseRejectedResult).reason).toMatchObject({
-          code: "NETWORK_TIMEOUT",
-          retryable: true,
-        });
         expect(await workerRefreshToken(shop)).toBe(rotated.refresh_token);
       });
 

@@ -124,15 +124,36 @@ model SyncPolicy {
 
 }
 
+// Rows this design writes have source columns = side A. Older rows and rows from the old
+// saveMapping can be reversed: read every row through sidesOf (app/domain/sides.ts).
 model ProductMapping {
   id                  String   @id @default(cuid())
   workspaceId         String
   sourceShopDomain    String
-  sourceProductGid    String
+  sourceProductGid    String?
   targetShopDomain    String
-  targetProductGid    String
+  targetProductGid    String?
   verifiedAt          DateTime?
   createdAt           DateTime @default(now())
+  linkKey             String   @unique
+  state               String   @default("ACTIVE") // QUEUED COPYING ACTIVE FAILED DELETE_WAIT DELETING DELETED DELETE_HELD UNLINKED EXCLUDED ABANDONED HELD
+  originSide          String? // the store this link's product came from; never a tie-break
+  createdBy           String   @default("MANUAL") // FIRST_COPY NEW_PRODUCT MANUAL
+  copyRound           Int      @default(0) // +1 for every new copy round on the link
+  tagBase             Json? // the one tag base shared by both sides
+  copyStartedAt       DateTime?
+  copySentAt          DateTime?
+  holdReason          String? // why HELD or EXCLUDED; TURNED_OFF on rows Turn off made UNLINKED or ABANDONED
+  lastError           String?
+  deleteDueAt         DateTime?
+  deletedSide         String?
+  deleteGatesOpenAtSeen Boolean? // both delete gates open when the delete was seen
+  retiredGids         Json?
+  firstCopyRunId      String?
+  linkSides           LinkSide[]
+  mediaLinks          MediaLink[]
+  writeIntents        WriteIntent[]
+  variantMappings     VariantMapping[]
 
   @@unique([sourceShopDomain, sourceProductGid, targetShopDomain], map: "ProductMapping_source_target_unique")
   @@unique([targetShopDomain, targetProductGid, sourceShopDomain], map: "ProductMapping_target_source_unique")
@@ -153,11 +174,21 @@ model VariantMapping {
   targetInventoryGid   String?
   verifiedAt           DateTime?
   createdAt            DateTime @default(now())
+  // Backfilled through VariantSnapshot.productGid; rows that do not resolve stay null.
+  productMappingId     String?
+  state                String   @default("ACTIVE") // ACTIVE REMOVED DELETE_HELD
+  baseA                Json?
+  baseB                Json?
+  lastCopy             Json?
+  productMapping       ProductMapping? @relation(fields: [productMappingId], references: [id], onDelete: Cascade)
 
   @@unique([sourceShopDomain, sourceVariantGid, targetShopDomain], map: "VariantMapping_source_target_unique")
   @@unique([targetShopDomain, targetVariantGid, sourceShopDomain], map: "VariantMapping_target_source_unique")
   @@index([workspaceId])
   @@index([workspaceId, createdAt, id])
+  @@index([sourceShopDomain, sourceInventoryGid])
+  @@index([targetShopDomain, targetInventoryGid])
+  @@index([productMappingId])
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
 
 }
@@ -181,18 +212,27 @@ model LocationMapping {
 }
 
 model WebhookEvent {
-  id          String   @id @default(cuid())
-  shopDomain  String
-  deliveryId  String
-  topic       String
-  resourceId  String?
-  status      String   @default("RECEIVED")
-  receivedAt  DateTime @default(now())
-  processedAt DateTime?
-  attempts    Int       @default(0)
-  lastError   String?
-  eventId     String?
-  triggeredAt DateTime?
+  id              String    @id @default(cuid())
+  shopDomain      String
+  deliveryId      String
+  topic           String
+  resourceId      String?
+  status          String    @default("RECEIVED")
+  receivedAt      DateTime  @default(dbgenerated("timezone('UTC'::text, clock_timestamp())"))
+  processedAt     DateTime?
+  attempts        Int       @default(0)
+  lastError       String?
+  eventId         String?
+  triggeredAt     DateTime?
+  // Stock deliveries: the level's location, as a GID. resourceId holds the item's GID.
+  locationGid     String?
+  // The body's own updated_at, which the signature covers, unlike the headers.
+  signedUpdatedAt DateTime?
+  // products/* only: hashes of the catalog fields and of the stock numbers (catalog-hash.ts).
+  catalogHash     String?
+  stockHash       String?
+  // What intake decided: STOCK_SIGNAL, NO_CATALOG_CHANGE, DIRTY, NOT_SYNCING, UNMAPPED...
+  outcome         String?
 
   @@unique([shopDomain, deliveryId])
   @@index([shopDomain, receivedAt])
@@ -223,9 +263,12 @@ model SyncJob {
   leaseOwner  String?
   maxAttempts Int       @default(5)
   startedAt   DateTime?
+  lane        Int       @default(1) // 0 live, 1 sweep, 2 first copy
+  linkId      String?
 
   @@index([workspaceId, status, createdAt])
   @@index([status, availableAt, leaseUntil])
+  @@index([status, lane, availableAt])
   @@index([previewId])
   @@index([eventId])
 }
@@ -250,6 +293,7 @@ model SyncConflict {
   @@index([workspaceId, status])
   @@index([workspaceId, createdAt, id])
   @@index([jobId, status])
+  @@index([workspaceId, code, createdAt], map: "SyncConflict_code")
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
 
 }
@@ -607,4 +651,289 @@ model CatalogOperation {
   createdAt DateTime @default(now())
   completedAt DateTime?
   @@index([shopDomain, createdAt])
+}
+
+// ---- Two-way sync, stock lane (docs/design/WPAS-v2.md section 7) ----
+
+/// One per StorePair: whether automatic two-way sync is off, watching, on or paused.
+/// Plain ids, like StockPool: Workspace relations are Restrict and erasure deletes these.
+model PairAutomation {
+  id              String    @id @default(cuid())
+  workspaceId     String
+  storePairId     String    @unique
+  status          String    @default("OFF") // OFF OBSERVING ON PAUSED
+  pausedFrom      String? // OBSERVING or ON: where Resume returns
+  pauseReason     String? // OWNER SCOPE UNINSTALL OWNER_ENDED RESTORE
+  stockStop       String? // MANY_SMALL_EDITS
+  stockStopSide   String? // A or B: the side whose edits set the stop
+  needsRebaseline Boolean   @default(false)
+  originSide      String? // A or B: the first copy's origin, and the only tie-break side
+  targetMode      String    @default("MIRROR") // MIRROR or CLAMP
+  deleteAtoB      Json? // {by, at}: deletes in A reach B
+  deleteBtoA      Json?
+  limits          Json
+  publicationMap  Json      @default("{}") // {"A": [publication ids], "B": [...]}
+  holds           Json      @default("{}") // guard holds and allowances per kind:side
+  trialTag        String?
+  graceMinutes    Int       @default(10)
+  previewId       String?
+  turnedOnBy      String? // shop:userId, re-checked as assertApprover does
+  turnedOnAt      DateTime?
+  pausedAt        DateTime?
+  recoveryUntil   DateTime?
+  manualUntil     DateTime? // the pair's manual window
+  lastManual      Json? // {startedAt, finishedAt, changed, failed, waiting}
+  sweepState      Json      @default("{}")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([status])
+}
+
+/// One matched variant at one mapped location pair: the number both stores should show.
+model StockKey {
+  id                String         @id @default(cuid())
+  workspaceId       String
+  storePairId       String
+  variantMappingId  String
+  locationMappingId String
+  state             String         @default("SEEDING") // SEEDING SEED_BLOCKED ACTIVE RETIRED
+  seedSide          String? // X in 4.4; null when no side wins
+  seedKnownOther    Int? // a number, or null to take Y's number at seed
+  agreed            Int?
+  oversold          Boolean        @default(false)
+  rebaselineFrom    String? // A or B while a re-baseline waits
+  manualUntil       DateTime? // this key's owner window
+  settledAt         DateTime? // first time both sides' seen equalled target
+  wakeAt            DateTime?
+  leaseOwner        String?
+  leaseUntil        DateTime?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+  sides             StockKeySide[]
+
+  @@index([variantMappingId, locationMappingId])
+  @@index([storePairId, state])
+}
+
+/// Per store: the number already accounted for, and the state of reads and writes.
+model StockKeySide {
+  id                 String    @id @default(cuid())
+  stockKeyId         String
+  side               String // A or B
+  shopDomain         String
+  itemGid            String
+  locationGid        String
+  retiredAt          DateTime?
+  seen               Int?
+  seenCommitted      Int       @default(0)
+  lastRead           Int?
+  status             String    @default("OK") // OK UNTRACKED NOT_STOCKED LOCATION_INACTIVE GONE HELD_LARGE HELD_RUNAWAY HELD_BASELINE LEDGER_INCONSISTENT BLOCKED_<code>
+  needsAnchor        Boolean   @default(false)
+  needRead           Boolean   @default(false)
+  forceAccept        Boolean   @default(false)
+  epoch              Int       @default(0)
+  openOpId           String?
+  signalSeq          BigInt    @default(0)
+  readSeq            BigInt    @default(0)
+  lastSignal         String? // WEBHOOK SWEEP VERIFY RECOVERY OWNER: who last raised signalSeq
+  signalUpdatedAt    DateTime?
+  readAt             DateTime?
+  readNotBefore      DateTime?
+  writeNotBefore     DateTime?
+  sweptAt            DateTime?
+  refusedRun         Int       @default(0)
+  staleTries         Int       @default(0)
+  lookedAt           Int?
+  largeSince         DateTime?
+  largeDelta         Int?
+  lastLargeAt        DateTime?
+  lastLargeDelta     Int?
+  heldDelta          Int? // the edit part of a held change, kept until the anchor after a Reject
+  putBack            Boolean   @default(false) // "Put them back": the next read rejects a non-order change
+  lastEditAt         DateTime? // last edit-labelled change, for the many-small-edits stop
+  editWindowStart    DateTime?
+  editCount          Int       @default(0)
+  lastWriteFrom      Int?
+  lastWriteAt        DateTime?
+  lastWriteCreatedAt DateTime?
+  bothOutUntil       DateTime?
+  stockKey           StockKey  @relation(fields: [stockKeyId], references: [id], onDelete: Cascade)
+
+  @@unique([stockKeyId, side])
+  @@index([shopDomain, sweptAt])
+  @@index([shopDomain, lastEditAt])
+}
+
+/// One stock write: its id is also the idempotency key, and requestJson is resent as is.
+model StockOp {
+  id              String    @id // UUID: also the idempotency key
+  workspaceId     String
+  stockKeyId      String
+  side            String
+  shopDomain      String
+  fromQty         Int
+  toQty           Int
+  delta           Int
+  requestJson     String // text, resent byte for byte
+  status          String // SENT APPLIED REFUSED FAILED AMBIGUOUS ASSUMED_APPLIED ASSUMED_NOT_APPLIED
+  origin          String    @default("AUTOMATIC") // AUTOMATIC or OWNER
+  firstSentAt     DateTime
+  lastSentAt      DateTime?
+  nextAttemptAt   DateTime?
+  attempts        Int       @default(1)
+  failedAnswers   Int       @default(0) // ADJUST_QUANTITIES_FAILED answers so far
+  concurrentSince DateTime?
+  groupGid        String?
+  groupCreatedAt  DateTime?
+  lastErrorCode   String?
+  resolvedAt      DateTime?
+  resolvedBy      String?
+
+  @@index([stockKeyId, status])
+  @@index([workspaceId, resolvedAt])
+}
+
+/// The client's stock log; echoes write nothing, so volume follows real changes.
+model StockEvent {
+  id          String   @id @default(cuid())
+  workspaceId String
+  stockKeyId  String
+  at          DateTime @default(dbgenerated("timezone('UTC'::text, clock_timestamp())"))
+  kind        String // SEED ANCHOR OBSERVED_ORDER OBSERVED_EDIT APPLIED REFUSED FAILED OVERSOLD AMBIGUOUS HELD ACCEPTED REJECTED MANUAL REBASELINE SKIPPED BOTH_INVALID WOULD_WRITE CHECKPOINT
+  side        String?
+  storeBefore Int?
+  storeAfter  Int?
+  delta       Int?
+  agreedAfter Int?
+  source      String? // the side's lastSignal, or MANUAL for a person's action
+  opId        String?
+  actor       String?
+  note        String?
+
+  @@index([stockKeyId, at])
+  @@index([workspaceId, at])
+}
+
+model ShopStockHealth {
+  shopDomain        String    @id
+  failures          Int       @default(0)
+  nextTryAt         DateTime?
+  state             String    @default("OK") // OK BACKOFF AUTH_LOST
+  lastOkAt          DateTime?
+  lastFailedAt      DateTime?
+  refreshLeaseUntil DateTime? // used only if WPSA2's refresh lock is absent; it is present
+}
+
+// ---- Two-way sync, product links (WPAS-v2 section 7) ----
+
+/// One per link per side: that side's values in its own form, and its delivery hashes.
+model LinkSide {
+  id                    String         @id @default(cuid())
+  productMappingId      String
+  side                  String
+  shopDomain            String
+  base                  Json? // this side's values in its own form, mediaOrder included
+  baseVersion           Int            @default(0) // the fence
+  lastReadUpdatedAt     DateTime?
+  lastWriteUpdatedAt    DateTime?
+  lastDeliveryUpdatedAt DateTime? // newest signed updated_at stored for this side
+  lastCatalogHash       String?
+  lastStockHash         String?
+  mediaJobId            String? // a productReorderMedia job not yet done
+  rejected              Json           @default("{}")
+  productMapping        ProductMapping @relation(fields: [productMappingId], references: [id], onDelete: Cascade)
+
+  @@unique([productMappingId, side])
+}
+
+model MediaLink {
+  id               String         @id @default(cuid())
+  productMappingId String
+  gidA             String?
+  gidB             String?
+  state            String         @default("ACTIVE") // ACTIVE ADDING REMOVED FAILED SKIPPED
+  altA             String?
+  altB             String?
+  stampA           Json?
+  stampB           Json?
+  mediaType        String?
+  lastErrorCode    String? // Shopify's code, or TIMEOUT after 30 minutes in ADDING
+  productMapping   ProductMapping @relation(fields: [productMappingId], references: [id], onDelete: Cascade)
+
+  @@unique([productMappingId, gidA])
+  @@unique([productMappingId, gidB])
+}
+
+model WriteIntent {
+  id               String         @id @default(cuid())
+  productMappingId String
+  side             String
+  shopDomain       String
+  kind             String // COPY FIELDS VARIANTS STRUCTURE MEDIA DELETE
+  sent             Json
+  previousBase     Json?
+  jobId            String?
+  operationId      String?
+  status           String         @default("PENDING") // PENDING APPLIED NOT_APPLIED
+  startedAt        DateTime       @default(dbgenerated("timezone('UTC'::text, clock_timestamp())"))
+  resolvedAt       DateTime?
+  productMapping   ProductMapping @relation(fields: [productMappingId], references: [id], onDelete: Cascade)
+
+  @@index([productMappingId, status])
+}
+
+/// A product that changed and waits for a pass; version counts deliveries and sweeps.
+model DirtyResource {
+  id               String   @id @default(cuid())
+  workspaceId      String
+  shopDomain       String
+  kind             String   @default("PRODUCT")
+  gid              String
+  productMappingId String?
+  version          BigInt   @default(0)
+  processedVersion BigInt   @default(0)
+  queuedVersion    BigInt   @default(0)
+  firstSeenAt      DateTime
+  lastSeenAt       DateTime
+  nextRunAt        DateTime
+  source           String   @default("WEBHOOK")
+
+  @@unique([shopDomain, kind, gid])
+  @@index([nextRunAt])
+}
+
+model SkuClaim {
+  workspaceId      String
+  sku              String
+  productMappingId String
+  originShop       String // the store the claiming link copies from
+  createdAt        DateTime @default(now())
+
+  @@id([workspaceId, sku, productMappingId])
+  @@index([workspaceId, sku])
+}
+
+model GuardCounter {
+  workspaceId String
+  kind        String
+  side        String
+  bucketStart DateTime
+  count       Int      @default(0)
+
+  @@id([workspaceId, kind, side, bucketStart])
+}
+
+model FirstCopyRun {
+  id          String    @id @default(cuid())
+  workspaceId String
+  originShop  String
+  targetShop  String
+  previewId   String?
+  status      String    @default("RUNNING") // RUNNING COMPLETED PARTIAL
+  counts      Json      @default("{}") // figures, and the feed's cursor and feedDoneAt
+  startedBy   String
+  startedAt   DateTime  @default(dbgenerated("timezone('UTC'::text, clock_timestamp())"))
+  finishedAt  DateTime?
+  lastError   String?
 }

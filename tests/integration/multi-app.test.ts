@@ -500,6 +500,12 @@ const WEBHOOKS: {
     topic: "inventory_levels/update",
     body: () => ({ inventory_item_id: 200 }),
   },
+  {
+    file: "webhooks.inventory.items.update.tsx",
+    path: "/webhooks/inventory/items/update",
+    topic: "inventory_items/update",
+    body: () => ({ id: 200, tracked: true }),
+  },
   ...["customers/data_request", "customers/redact"].map((topic) => ({
     file: "webhooks.privacy.tsx",
     path: "/webhooks/privacy",
@@ -1229,7 +1235,8 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
           client.offlineExecutor(shop),
         ]);
         await until(() => refreshes().length);
-        await until(tokenLockWaiters);
+        // The second call in this process shares the first's refresh, not its lock.
+        expect(await tokenLockWaiters()).toBe(0);
         expect(refreshes()).toHaveLength(1);
         answer.release(stub.json(rotated));
         for (const execute of await both) {

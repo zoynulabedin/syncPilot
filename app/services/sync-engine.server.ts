@@ -1,10 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import type { Prisma, PrismaClient, SyncJob, SyncPolicy } from "@prisma/client";
+import {
+  Prisma,
+  type PrismaClient,
+  type SyncJob,
+  type SyncPolicy,
+} from "@prisma/client";
 import { z } from "zod";
 import prisma from "../db.server";
 import { DomainError } from "../domain/guards";
 import { databaseNow } from "./database-clock.server";
+import { locationSides, productSides, variantSides } from "../domain/sides";
+import {
+  NEW_OPERATIONS,
+  NEW_WRITE_OPERATIONS,
+  OLD_PLAN_OPERATIONS,
+  holdsOnLostLease,
+  isNewOperation,
+  isNewWriteOperation,
+  wouldWriteDelay,
+} from "../domain/job-operations";
+import { CLOSED_GATE_CODES, writeGates } from "../domain/write-gates";
+import { closeJobWork } from "./job-cleanup.server";
 import {
   assertCurrentPlan,
   assertWriteGates,
@@ -169,28 +186,72 @@ async function mappings(
   policy: SyncPolicy,
   db: Database = prisma,
 ): Promise<Mappings> {
+  // Rows in either orientation, each read through its sides and turned to face this
+  // policy. Only ACTIVE links and variant rows sync; the CHECK gives them both GIDs.
+  const shops = [policy.sourceShopDomain, policy.targetShopDomain];
+  const facing = {
+    sourceShop: policy.sourceShopDomain,
+    targetShop: policy.targetShopDomain,
+  };
   const where = {
     workspaceId: policy.workspaceId,
-    sourceShopDomain: policy.sourceShopDomain,
-    targetShopDomain: policy.targetShopDomain,
+    sourceShopDomain: { in: shops },
+    targetShopDomain: { in: shops },
   };
   const [products, variants, locations] = await Promise.all([
-    db.productMapping.findMany({ where }),
-    db.variantMapping.findMany({ where }),
+    db.productMapping.findMany({ where: { ...where, state: "ACTIVE" } }),
+    db.variantMapping.findMany({ where: { ...where, state: "ACTIVE" } }),
     db.locationMapping.findMany({ where }),
   ]);
-  return { products, variants, locations };
+  const distinct = <
+    R extends { sourceShopDomain: string; targetShopDomain: string },
+  >(
+    rows: R[],
+  ) => rows.filter((row) => row.sourceShopDomain !== row.targetShopDomain);
+  return {
+    products: distinct(products).flatMap((row) => {
+      const sides = productSides(row, facing);
+      return sides.A.productGid && sides.B.productGid
+        ? [
+            {
+              sourceProductGid: sides.A.productGid,
+              targetProductGid: sides.B.productGid,
+              verifiedAt: row.verifiedAt,
+            },
+          ]
+        : [];
+    }),
+    variants: distinct(variants).map((row) => {
+      const sides = variantSides(row, facing);
+      return {
+        sourceVariantGid: sides.A.variantGid,
+        targetVariantGid: sides.B.variantGid,
+        sourceInventoryGid: sides.A.inventoryGid,
+        targetInventoryGid: sides.B.inventoryGid,
+        verifiedAt: row.verifiedAt,
+      };
+    }),
+    locations: distinct(locations).map((row) => {
+      const sides = locationSides(row, facing);
+      return {
+        sourceLocationGid: sides.A.locationGid,
+        targetLocationGid: sides.B.locationGid,
+        verifiedAt: row.verifiedAt,
+      };
+    }),
+  };
 }
 async function importedState(
   shop: string,
   maps: Mappings,
   source: boolean,
 ): Promise<CatalogRecords> {
+  // The last completed import, so an import in flight cannot block a comparison.
   const latest = await prisma.catalogSnapshot.findFirst({
-    where: { shopDomain: shop },
+    where: { shopDomain: shop, status: "COMPLETED" },
     orderBy: { startedAt: "desc" },
   });
-  if (latest?.status !== "COMPLETED")
+  if (!latest)
     throw new SyncError(
       "IMPORT_REQUIRED",
       "Complete the latest catalog import for both stores before comparing.",
@@ -487,6 +548,8 @@ async function executeGroup(
   if (!first || first.kind === "HOLD")
     throw new SyncError("INVALID_INPUT", "A held change cannot be executed.");
   const kind = first.kind;
+  // An owner approved this exact plan, unless standing automatic consent queued it.
+  const trigger = payloadObject(job.payload).consentId ? "automatic" : "owner";
   await renew(job, workerId);
   await prisma.$transaction(
     async (tx) => {
@@ -672,7 +735,7 @@ async function executeGroup(
             policy.targetShopDomain,
             INVENTORY_SET,
             { input, idempotencyKey: `syncpilot:${job.id}:${key}` },
-            { write: true, inventory: true },
+            { write: true, inventory: true, trigger },
           );
           mutationErrors(result.inventorySetQuantities);
           const observed = await readLevel(
@@ -715,7 +778,7 @@ async function executeGroup(
               policy.targetShopDomain,
               PRODUCT_UPDATE,
               { product: { id: first.targetId, ...fields } },
-              { write: true },
+              { write: true, trigger },
             );
             mutationErrors(result.productUpdate);
           } else {
@@ -736,7 +799,7 @@ async function executeGroup(
                 productId: first.targetProductId,
                 variants: [{ id: first.targetId, ...fields }],
               },
-              { write: true },
+              { write: true, trigger },
             );
             mutationErrors(result.productVariantsBulkUpdate);
           }
@@ -969,169 +1032,6 @@ async function reconcile(job: SyncJob, workerId: string) {
   });
 }
 
-/** Durable inbox delivery creates an idempotent job in the same DB transaction. */
-export async function dispatchInbox(limit = 25) {
-  let dispatched = 0;
-  for (let index = 0; index < Math.min(limit, 100); index++) {
-    const result = await prisma.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<
-        { id: string }[]
-      >`SELECT id FROM "WebhookEvent" WHERE status = 'RECEIVED' ORDER BY "receivedAt" FOR UPDATE SKIP LOCKED LIMIT 1`;
-      if (!rows[0]) return false;
-      const event = await tx.webhookEvent.findUniqueOrThrow({
-        where: { id: rows[0].id },
-      });
-      const connection = await tx.shopConnection.findUnique({
-        where: { shopDomain: event.shopDomain },
-      });
-      if (
-        !connection ||
-        connection.status !== "CONNECTED" ||
-        connection.uninstalledAt
-      ) {
-        await tx.webhookEvent.update({
-          where: { id: event.id },
-          data: {
-            status: "IGNORED",
-            processedAt: new Date(),
-            lastError: "UNINSTALLED",
-          },
-        });
-        return true;
-      }
-      await tx.syncJob.upsert({
-        where: { idempotencyKey: `webhook:${event.id}` },
-        create: {
-          workspaceId: connection.workspaceId ?? "",
-          policyId: "",
-          sourceShop: event.shopDomain,
-          targetShop: event.shopDomain,
-          eventId: event.id,
-          operation: "WEBHOOK_REFRESH",
-          payload: { topic: event.topic, resourceId: event.resourceId },
-          idempotencyKey: `webhook:${event.id}`,
-        },
-        update: {},
-      });
-      await tx.webhookEvent.update({
-        where: { id: event.id },
-        data: {
-          status: "DISPATCHED",
-          attempts: { increment: 1 },
-          processedAt: new Date(),
-        },
-      });
-      return true;
-    });
-    if (!result) break;
-    dispatched++;
-  }
-  return dispatched;
-}
-
-/**
- * A source event can change what the destination should hold. A destination
- * event matters only for a resource this policy maps: the comparison then checks
- * the destination's live values against the fields the source owns, so a human
- * edit shows as drift, and the app's own write compares clean. It never writes.
- */
-async function eventCanDriftPolicy(
-  policy: SyncPolicy,
-  shop: string,
-  { topic, resourceId }: Prisma.JsonObject,
-) {
-  if (policy.sourceShopDomain === shop) return true;
-  const where = {
-    workspaceId: policy.workspaceId,
-    sourceShopDomain: policy.sourceShopDomain,
-    targetShopDomain: policy.targetShopDomain,
-  };
-  if (topic === "INVENTORY_LEVELS_UPDATE")
-    return (
-      policy.syncInventory &&
-      (typeof resourceId !== "string" ||
-        !!(await prisma.variantMapping.findFirst({
-          where: {
-            ...where,
-            targetInventoryGid: `gid://shopify/InventoryItem/${resourceId}`,
-          },
-          select: { id: true },
-        })))
-    );
-  return (
-    typeof resourceId !== "string" ||
-    !!(await prisma.productMapping.findFirst({
-      where: {
-        ...where,
-        targetProductGid: `gid://shopify/Product/${resourceId}`,
-      },
-      select: { id: true },
-    }))
-  );
-}
-
-async function refreshWebhook(job: SyncJob, workerId: string) {
-  const payload = payloadObject(job.payload);
-  let snapshotId =
-    typeof payload.snapshotId === "string" ? payload.snapshotId : undefined;
-  if (!snapshotId) {
-    const snapshot = await prisma.catalogSnapshot.create({
-      data: { shopDomain: job.sourceShop, status: "QUEUED" },
-    });
-    snapshotId = snapshot.id;
-    await prisma.syncJob.update({
-      where: { id: job.id },
-      data: { payload: toJson({ ...payload, snapshotId }) },
-    });
-  }
-  await executeCatalogImport(snapshotId, job.sourceShop, () =>
-    renew(job, workerId),
-  );
-  const policies = await prisma.syncPolicy.findMany({
-    where: {
-      OR: [
-        { sourceShopDomain: job.sourceShop },
-        { targetShopDomain: job.sourceShop },
-      ],
-      workspaceId: job.workspaceId,
-      enabled: true,
-      status: "ACTIVE",
-    },
-  });
-  for (const policy of policies) {
-    if (!(await eventCanDriftPolicy(policy, job.sourceShop, payload))) continue;
-    // One that has not started reads live state when it runs, so it covers this.
-    const waiting = await prisma.syncJob.findFirst({
-      where: {
-        policyId: policy.id,
-        operation: "RECONCILE",
-        status: "PENDING",
-        attempts: 0,
-      },
-      select: { id: true },
-    });
-    if (waiting) continue;
-    await prisma.syncJob.upsert({
-      where: { idempotencyKey: `reconcile-event:${policy.id}:${job.eventId}` },
-      create: {
-        workspaceId: policy.workspaceId,
-        policyId: policy.id,
-        sourceShop: policy.sourceShopDomain,
-        targetShop: policy.targetShopDomain,
-        operation: "RECONCILE",
-        eventId: job.eventId,
-        idempotencyKey: `reconcile-event:${policy.id}:${job.eventId}`,
-      },
-      update: {},
-    });
-  }
-  if (job.eventId)
-    await prisma.webhookEvent.update({
-      where: { id: job.eventId },
-      data: { status: "PROCESSED", processedAt: new Date(), lastError: null },
-    });
-}
-
 async function recoverExpiredLeases() {
   const now = await databaseNow();
   const expired = await prisma.syncJob.findMany({
@@ -1139,7 +1039,8 @@ async function recoverExpiredLeases() {
     take: 50,
   });
   for (const job of expired) {
-    const writes = job.operation === "APPLY_PREVIEW";
+    // An approved plan is held for a person; every other operation resumes from state.
+    const writes = holdsOnLostLease(job.operation);
     await prisma.$transaction(async (tx) => {
       const changed = await tx.syncJob.updateMany({
         where: {
@@ -1188,43 +1089,107 @@ async function recoverExpiredLeases() {
     });
   }
 }
+
+const NEW_OPS_SQL = Prisma.join([...NEW_OPERATIONS]);
+const NEW_WRITES_SQL = Prisma.join([...NEW_WRITE_OPERATIONS]);
+const OLD_PLAN_SQL = Prisma.join([...OLD_PLAN_OPERATIONS]);
+
+/**
+ * Takes the next job: lowest lane first, then the oldest due (WPAS-v2 section 6). A job
+ * whose link already has one running waits, so one link's passes, copies and deletes
+ * run strictly one at a time. One import or old-path job per shop runs at a time, as
+ * before; the new operations are not held behind them. The old plan path runs only on
+ * a pair whose automation is OFF or absent, and every run-mode gated job only in run
+ * mode for its trigger (section 9, jobMode in app/domain/run-mode.ts), so a job outside
+ * it stays PENDING and spends no attempt.
+ */
 async function claimJob(workerId: string) {
-  return prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<
-      { id: string; sourceShop: string }[]
-    >`SELECT j.id, j."sourceShop" FROM "SyncJob" j WHERE j.status IN ('PENDING','RETRY') AND j."availableAt" <= (clock_timestamp() AT TIME ZONE 'UTC')::timestamp(3) AND j.attempts < j."maxAttempts" AND NOT EXISTS (SELECT 1 FROM "SyncJob" running WHERE running.status = 'RUNNING' AND running."sourceShop" = j."sourceShop" AND running."leaseUntil" > NOW()) ORDER BY j."availableAt", j."createdAt" FOR UPDATE SKIP LOCKED LIMIT 1`;
-    if (!rows[0]) return null;
-    const locked = await tx.$queryRaw<
-      { locked: boolean }[]
-    >`SELECT pg_try_advisory_xact_lock(hashtext(${`claim:${rows[0].sourceShop}`})) AS locked`;
-    if (!locked[0]?.locked) return null;
-    const now = await databaseNow(tx);
-    if (
-      await tx.syncJob.count({
-        where: {
-          sourceShop: rows[0].sourceShop,
+  const switches = writeGates();
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<
+        { id: string; sourceShop: string; operation: string }[]
+      >`SELECT j.id, j."sourceShop", j.operation FROM "SyncJob" j
+        LEFT JOIN LATERAL (
+          SELECT a.status, a."pauseReason", a."pausedFrom", a."pausedAt"
+          FROM "PairAutomation" a
+          JOIN "StorePair" p ON p.id = a."storePairId" AND p.status = 'VERIFIED'
+          WHERE a."workspaceId" = j."workspaceId"
+          ORDER BY a."updatedAt" DESC LIMIT 1
+        ) pa ON true
+        WHERE j.status IN ('PENDING','RETRY')
+          AND j."availableAt" <= (clock_timestamp() AT TIME ZONE 'UTC')::timestamp(3)
+          AND j.attempts < j."maxAttempts"
+          AND (j."linkId" IS NULL OR NOT EXISTS (
+            SELECT 1 FROM "SyncJob" r WHERE r."linkId" = j."linkId" AND r.status = 'RUNNING'))
+          AND (j.operation IN (${NEW_OPS_SQL}) OR NOT EXISTS (
+            SELECT 1 FROM "SyncJob" running WHERE running.status = 'RUNNING'
+              AND running."sourceShop" = j."sourceShop" AND running."leaseUntil" > NOW()
+              AND running.operation NOT IN (${NEW_OPS_SQL})))
+          AND (j.operation NOT IN (${OLD_PLAN_SQL}) OR pa.status IS NULL OR pa.status = 'OFF')
+          AND (
+            NOT (j."linkId" IS NOT NULL OR j.operation IN (${NEW_WRITES_SQL}) OR j.operation = 'CATALOG_SWEEP')
+            OR pa.status = 'OBSERVING'
+            OR (
+              (pa.status = 'ON' OR (pa.status = 'PAUSED' AND pa."pauseReason" = 'OWNER' AND pa."pausedFrom" = 'ON'))
+              AND NOT (j.operation IN (${NEW_WRITES_SQL}) AND NOT ${switches.SYNC})
+              AND (
+                (pa.status = 'ON' AND ${switches.AUTOMATIC})
+                OR (j.payload->>'trigger' = 'owner' AND (
+                  pa.status = 'ON'
+                  OR (CASE WHEN j.payload->>'ownerAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+                    THEN ((j.payload->>'ownerAt')::timestamptz AT TIME ZONE 'UTC') END) > pa."pausedAt"
+                ))
+              )
+            )
+          )
+        ORDER BY j.lane, j."availableAt", j."createdAt"
+        FOR UPDATE OF j SKIP LOCKED LIMIT 1`;
+      const row = rows[0];
+      if (!row) return null;
+      const now = await databaseNow(tx);
+      if (!isNewOperation(row.operation)) {
+        const locked = await tx.$queryRaw<
+          { locked: boolean }[]
+        >`SELECT pg_try_advisory_xact_lock(hashtext(${`claim:${row.sourceShop}`})) AS locked`;
+        if (!locked[0]?.locked) return null;
+        if (
+          await tx.syncJob.count({
+            where: {
+              sourceShop: row.sourceShop,
+              status: "RUNNING",
+              leaseUntil: { gt: now },
+              operation: { notIn: [...NEW_OPERATIONS] },
+            },
+          })
+        )
+          return null;
+      }
+      const job = await tx.syncJob.update({
+        where: { id: row.id },
+        data: {
           status: "RUNNING",
-          leaseUntil: { gt: now },
+          attempts: { increment: 1 },
+          leaseOwner: workerId,
+          leaseUntil: leaseFrom(now),
+          startedAt: now,
+          lastError: null,
         },
-      })
+      });
+      await tx.syncAttempt.create({
+        data: { jobId: job.id, attempt: job.attempts, status: "RUNNING" },
+      });
+      return job;
+    });
+  } catch (error) {
+    // The one-running-per-link index is the backstop: losing that race claims nothing.
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
     )
       return null;
-    const job = await tx.syncJob.update({
-      where: { id: rows[0].id },
-      data: {
-        status: "RUNNING",
-        attempts: { increment: 1 },
-        leaseOwner: workerId,
-        leaseUntil: leaseFrom(now),
-        startedAt: now,
-        lastError: null,
-      },
-    });
-    await tx.syncAttempt.create({
-      data: { jobId: job.id, attempt: job.attempts, status: "RUNNING" },
-    });
-    return job;
-  });
+    throw error;
+  }
 }
 function safeFailure(error: unknown) {
   if (error instanceof SyncError) return error;
@@ -1240,15 +1205,116 @@ function safeFailure(error: unknown) {
     "The worker could not safely complete this operation. Review diagnostics before retrying.",
   );
 }
+
+/** The automation of the workspace's verified pair, which the claim joined. */
+async function automationOf(tx: Prisma.TransactionClient, workspaceId: string) {
+  if (!workspaceId) return null;
+  return tx.pairAutomation.findFirst({
+    where: {
+      workspaceId,
+      storePairId: {
+        in: (
+          await tx.storePair.findMany({
+            where: { workspaceId, status: "VERIFIED" },
+            select: { id: true },
+          })
+        ).map((pair) => pair.id),
+      },
+    },
+    orderBy: { updatedAt: "desc" },
+  });
+}
+
+/**
+ * Run mode without writing mode, or a closed switch: the job stops right before its
+ * mutation (WPAS-v2 section 6). WOULD_WRITE is recorded once per job and version on its
+ * attempt row, where Activity reads it. While the pair is ON the job then waits 60 s,
+ * doubling to 5 minutes, with one more attempt allowed, so a closed gate never
+ * dead-letters it; in OBSERVING it ends there.
+ */
+export async function stopBeforeWrite(
+  job: SyncJob,
+  workerId: string,
+  wouldWrite: Prisma.InputJsonObject,
+  version = "",
+) {
+  return prisma.$transaction(async (tx) => {
+    const now = await databaseNow(tx);
+    const pair = await automationOf(tx, job.workspaceId);
+    const ends = pair?.status === "OBSERVING";
+    const [stops, recorded] = await Promise.all([
+      tx.syncAttempt.count({ where: { jobId: job.id, status: "WAITING" } }),
+      tx.syncAttempt.count({
+        where: {
+          jobId: job.id,
+          errorCode: "WOULD_WRITE",
+          details: { path: ["version"], equals: version },
+        },
+      }),
+    ]);
+    const fenced = await tx.syncJob.updateMany({
+      where: { id: job.id, status: "RUNNING", leaseOwner: workerId },
+      data: ends
+        ? {
+            status: "SUCCEEDED",
+            completedAt: now,
+            leaseOwner: null,
+            leaseUntil: null,
+            lastError: null,
+          }
+        : {
+            status: "PENDING",
+            availableAt: new Date(now.getTime() + wouldWriteDelay(stops)),
+            maxAttempts: { increment: 1 },
+            leaseOwner: null,
+            leaseUntil: null,
+            lastError:
+              "WOULD_WRITE: Waiting for writing mode or a write switch.",
+          },
+    });
+    if (!fenced.count) return false;
+    await tx.syncAttempt.updateMany({
+      where: { jobId: job.id, attempt: job.attempts, status: "RUNNING" },
+      data: {
+        status: ends ? "SUCCEEDED" : "WAITING",
+        completedAt: now,
+        ...(recorded
+          ? {}
+          : { errorCode: "WOULD_WRITE", details: { version, wouldWrite } }),
+      },
+    });
+    return true;
+  });
+}
+
 async function failJob(job: SyncJob, workerId: string, error: unknown) {
   const failure = safeFailure(error);
+  // A closed switch never dead-letters a state-based writer: it waits for the switch.
+  if (
+    isNewWriteOperation(job.operation) &&
+    CLOSED_GATE_CODES.has(failure.code)
+  ) {
+    await stopBeforeWrite(job, workerId, {
+      code: failure.code,
+      message: failure.message,
+    });
+    return;
+  }
+  // THROTTLED and 429 spend no attempt: backing off 1, 2, 4, 8 s would dead-letter in
+  // about 15 s. The wait is Shopify's, from Retry-After or throttleStatus.
+  const throttled = failure.code === "THROTTLED";
   const retry =
-    failure.retryable && !failure.uncertain && job.attempts < job.maxAttempts;
+    throttled ||
+    (failure.retryable && !failure.uncertain && job.attempts < job.maxAttempts);
   const held =
-    failure.uncertain ||
-    (!failure.retryable && job.operation === "APPLY_PREVIEW");
+    !throttled &&
+    (failure.uncertain ||
+      (!failure.retryable && holdsOnLostLease(job.operation)));
   const status = retry ? "RETRY" : held ? "HELD" : "DEAD_LETTER";
   const message = `${failure.code}: ${failure.message}`;
+  const delay = throttled
+    ? Math.max(1000, failure.retryAfterMs ?? retryDelay(job.attempts))
+    : retryDelay(job.attempts);
   await prisma.$transaction(async (tx) => {
     const now = await databaseNow(tx);
     const fenced = await tx.syncJob.updateMany({
@@ -1258,11 +1324,28 @@ async function failJob(job: SyncJob, workerId: string, error: unknown) {
         lastError: message,
         leaseOwner: null,
         leaseUntil: null,
-        availableAt: new Date(now.getTime() + retryDelay(job.attempts)),
+        availableAt: new Date(now.getTime() + delay),
+        ...(throttled ? { maxAttempts: { increment: 1 } } : {}),
         ...(retry ? {} : { completedAt: now }),
       },
     });
-    if (!fenced.count) return;
+    if (!fenced.count) {
+      // Cancelled while it ran: close what this attempt left open. A job another
+      // worker holds, or one recovered for a retry, keeps its snapshot and run.
+      const current = await tx.syncJob.findUnique({ where: { id: job.id } });
+      if (current?.status === "CANCELLED")
+        await closeJobWork(tx, [current], "CANCELLED");
+      else
+        await tx.syncAttempt.updateMany({
+          where: { jobId: job.id, attempt: job.attempts, status: "RUNNING" },
+          data: {
+            status: "INTERRUPTED",
+            errorCode: failure.code,
+            completedAt: now,
+          },
+        });
+      return;
+    }
     await tx.syncAttempt.updateMany({
       where: { jobId: job.id, attempt: job.attempts, status: "RUNNING" },
       data: {
@@ -1272,10 +1355,7 @@ async function failJob(job: SyncJob, workerId: string, error: unknown) {
         completedAt: now,
       },
     });
-    if (
-      job.operation === "CATALOG_IMPORT" ||
-      job.operation === "WEBHOOK_REFRESH"
-    ) {
+    if (job.operation === "CATALOG_IMPORT") {
       const current = await tx.syncJob.findUniqueOrThrow({
         where: { id: job.id },
       });
@@ -1316,13 +1396,6 @@ async function failJob(job: SyncJob, workerId: string, error: unknown) {
         },
       });
     }
-    // A comparison queued from an event carries its eventId for correlation, but
-    // only the refresh decides the event: that import already finished.
-    if (job.eventId && job.operation === "WEBHOOK_REFRESH")
-      await tx.webhookEvent.updateMany({
-        where: { id: job.eventId },
-        data: { status: retry ? "DISPATCHED" : "FAILED", lastError: message },
-      });
   });
   logger.warn(
     { jobId: job.id, code: failure.code, status, attempt: job.attempts },
@@ -1330,7 +1403,78 @@ async function failJob(job: SyncJob, workerId: string, error: unknown) {
   );
 }
 
-/** One bounded polling iteration. PostgreSQL remains the durable source of truth if Redis is unavailable. */
+/**
+ * Queues a job under its key. A key that ended CANCELLED or DEAD_LETTER is requeued in
+ * place, PENDING with five more attempts, as retryJob does; it is never inserted twice,
+ * and a key still queued, running or succeeded is left alone (WPAS-v2 section 6).
+ */
+export async function queueJob(
+  tx: Prisma.TransactionClient,
+  job: {
+    idempotencyKey: string;
+    workspaceId: string;
+    operation: string;
+    sourceShop: string;
+    targetShop: string;
+    lane: number;
+    linkId?: string | null;
+    payload?: Prisma.InputJsonObject;
+    availableAt?: Date;
+  },
+) {
+  const existing = await tx.syncJob.findUnique({
+    where: { idempotencyKey: job.idempotencyKey },
+  });
+  if (!existing)
+    return tx.syncJob.create({
+      data: {
+        idempotencyKey: job.idempotencyKey,
+        workspaceId: job.workspaceId,
+        policyId: "",
+        operation: job.operation,
+        sourceShop: job.sourceShop,
+        targetShop: job.targetShop,
+        lane: job.lane,
+        linkId: job.linkId ?? null,
+        payload: job.payload,
+        ...(job.availableAt ? { availableAt: job.availableAt } : {}),
+      },
+    });
+  if (existing.status !== "CANCELLED" && existing.status !== "DEAD_LETTER")
+    return existing;
+  return tx.syncJob.update({
+    where: { id: existing.id },
+    data: {
+      status: "PENDING",
+      availableAt: job.availableAt ?? (await databaseNow(tx)),
+      leaseUntil: null,
+      leaseOwner: null,
+      lastError: null,
+      completedAt: null,
+      maxAttempts: existing.attempts + 5,
+      ...(job.payload ? { payload: job.payload } : {}),
+    },
+  });
+}
+
+/**
+ * Where the two-way sync's operations (section 6) plug in as later packages build
+ * them. Each re-checks its own state, and stops before a mutation without writing mode
+ * through stopBeforeWrite. An operation with no handler is refused as unsupported.
+ */
+export type JobHandler = (
+  job: SyncJob,
+  renewLease: () => Promise<void>,
+  workerId: string,
+) => Promise<void | typeof STOPPED>;
+/** What a handler returns after stopBeforeWrite has rescheduled or ended its job. */
+export const STOPPED = "STOPPED" as const;
+export const jobHandlers: Partial<Record<string, JobHandler>> = {};
+
+/**
+ * One bounded polling iteration of the job loop. Webhook intake runs in the worker's
+ * other loop (runIntakeOnce), so a long import cannot delay a sale's signal.
+ */
 export async function runWorkerOnce(workerId = workerIdentity) {
   await prisma.workerHeartbeat.upsert({
     where: { id: workerId },
@@ -1338,7 +1482,6 @@ export async function runWorkerOnce(workerId = workerIdentity) {
     update: { seenAt: await databaseNow(), status: "RUNNING" },
   });
   await recoverExpiredLeases();
-  await dispatchInbox();
   const job = await claimJob(workerId);
   if (!job) return { processed: false };
   try {
@@ -1392,9 +1535,16 @@ export async function runWorkerOnce(workerId = workerIdentity) {
     else if (job.operation === "APPLY_PREVIEW")
       await applyPreview(job, workerId);
     else if (job.operation === "RECONCILE") await reconcile(job, workerId);
-    else if (job.operation === "WEBHOOK_REFRESH")
-      await refreshWebhook(job, workerId);
-    else
+    else if (jobHandlers[job.operation]) {
+      const handled = await jobHandlers[job.operation]!(
+        job,
+        () => renew(job, workerId),
+        workerId,
+      );
+      // stopBeforeWrite already decided this job's state.
+      if (handled === STOPPED)
+        return { processed: true, jobId: job.id, status: STOPPED };
+    } else
       throw new SyncError(
         "INVALID_INPUT",
         "This job operation is not supported.",

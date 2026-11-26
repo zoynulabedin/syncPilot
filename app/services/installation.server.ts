@@ -3,6 +3,8 @@ import prisma from "../db.server";
 import { normalizeShop } from "../domain/guards";
 import { databaseNow } from "./database-clock.server";
 import { rejectWebhook } from "./webhook-verification.server";
+import { WRITE_OPERATION_NAMES } from "../domain/job-operations";
+import { cancelJobs } from "./job-cleanup.server";
 
 type Tx = Prisma.TransactionClient;
 const WEBHOOK_ACTOR = "shopify:webhook";
@@ -82,19 +84,18 @@ async function pauseWriteAuthority(
     where: { workspaceId, status: { in: ["PENDING", "APPROVED"] } },
     data: { status: "REVOKED" },
   });
-  await tx.syncJob.updateMany({
-    where: {
+  // Every operation that may write, the two-way sync's included: one left out would be
+  // treated as a read and not cancelled on a scope change.
+  await cancelJobs(
+    tx,
+    {
       workspaceId,
-      operation: { in: ["APPLY_PREVIEW", "AUTO_PREVIEW"] },
+      operation: { in: [...WRITE_OPERATION_NAMES] },
       status: { in: ["PENDING", "RETRY", "RUNNING"] },
     },
-    data: {
-      status: "CANCELLED",
-      leaseUntil: null,
-      leaseOwner: null,
-      lastError,
-    },
-  });
+    reason,
+    lastError,
+  );
 }
 
 /** One row per event: a repeated delivery of it adds nothing to the trail. */
@@ -283,8 +284,9 @@ export async function revokeInstallation(
           reason: "APP_UNINSTALLED",
         },
       );
-    await tx.syncJob.updateMany({
-      where: {
+    await cancelJobs(
+      tx,
+      {
         OR: [
           { sourceShop: shop },
           { targetShop: shop },
@@ -292,13 +294,9 @@ export async function revokeInstallation(
         ],
         status: { in: ["PENDING", "RETRY", "RUNNING", "HELD"] },
       },
-      data: {
-        status: "CANCELLED",
-        leaseUntil: null,
-        leaseOwner: null,
-        lastError: "UNINSTALLED: A participating installation was removed.",
-      },
-    });
+      "UNINSTALLED",
+      "UNINSTALLED: A participating installation was removed.",
+    );
     await tx.storePairingRequest.updateMany({
       where: {
         OR: [{ initiatingShop: shop }, { destinationShop: shop }],

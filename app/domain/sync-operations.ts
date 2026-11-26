@@ -19,7 +19,7 @@ export const PRODUCTS_QUERY = `#graphql
 export const VARIANTS_QUERY = `#graphql
   query SyncPilotVariants($after: String) {
     productVariants(first: 100, after: $after, sortKey: ID) {
-      nodes { id sku barcode price compareAtPrice taxable inventoryPolicy selectedOptions { name value } product { id } inventoryItem { id tracked } }
+      nodes { id sku barcodes(first: 1) { nodes { value } } price compareAtPrice taxable inventoryPolicy selectedOptions { name value } product { id } inventoryItem { id tracked } }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -44,7 +44,7 @@ export const RESOURCES_QUERY = `#graphql
   query SyncPilotResources($ids: [ID!]!) {
     nodes(ids: $ids) {
       ... on Product { id title status handle descriptionHtml vendor productType tags updatedAt seo { title description } }
-      ... on ProductVariant { id sku barcode price compareAtPrice taxable inventoryPolicy selectedOptions { name value } product { id } inventoryItem { id tracked } }
+      ... on ProductVariant { id sku barcodes(first: 1) { nodes { value } } price compareAtPrice taxable inventoryPolicy selectedOptions { name value } product { id } inventoryItem { id tracked } }
       ... on Location { id name isActive }
     }
   }
@@ -76,3 +76,53 @@ export const INVENTORY_SET = `#graphql
     }
   }
 `;
+
+// ---- Two-way sync (docs/design/WPAS-v2.md, Appendix A), as validated there ----
+
+/** Up to 100 items at one location: tracked, level, available and committed. */
+export const STOCK_READ_QUERY = `#graphql
+  query SyncPilotStockRead($itemIds: [ID!]!, $locationId: ID!) {
+    nodes(ids: $itemIds) {
+      id
+      ... on InventoryItem {
+        tracked
+        updatedAt
+        inventoryLevel(locationId: $locationId, includeInactive: true) {
+          id
+          isActive
+          updatedAt
+          location { id isActive }
+          quantities(names: ["available", "committed"]) { name quantity updatedAt }
+        }
+      }
+    }
+  }
+`;
+/** One product's variants, a page at a time; pages near 50 keep it under 1000 points. */
+export const PRODUCT_VARIANTS_QUERY = `#graphql
+  query SyncPilotProductVariants($id: ID!, $first: Int!, $after: String) {
+    product(id: $id) {
+      id
+      variants(first: $first, after: $after) {
+        nodes {
+          id
+          title
+          sku
+          barcodes(first: 5) { nodes { value type } pageInfo { hasNextPage } }
+          price
+          compareAtPrice
+          taxable
+          inventoryPolicy
+          position
+          updatedAt
+          requiresComponents
+          selectedOptions { name value optionValue { id } }
+          media(first: 1) { nodes { id } }
+          inventoryItem { id tracked requiresShipping updatedAt unitCost { amount } countryCodeOfOrigin harmonizedSystemCode measurement { weight { value unit } } }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+`;
+export const PRODUCT_VARIANTS_PAGE = 50;

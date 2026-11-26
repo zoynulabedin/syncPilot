@@ -3,6 +3,7 @@ import { PRODUCT_FIELDS, VARIANT_FIELDS } from "./sync";
 export { PRODUCT_FIELDS, VARIANT_FIELDS } from "./sync";
 
 import { DomainError } from "./errors";
+import { writeGates } from "./write-gates";
 export { DomainError } from "./errors";
 
 export const PRICE_FIELDS = ["price", "compareAtPrice"] as const;
@@ -64,13 +65,14 @@ export function assertWriteGates(
   inventory = false,
   env: Record<string, string | undefined> = process.env,
 ) {
-  if (env.SYNC_WRITE_ENABLED !== "true")
+  const gates = writeGates(env);
+  if (!gates.SYNC)
     throw new DomainError(
       "WRITES_DISABLED",
       "Writes are disabled by the deployment safety switch.",
       409,
     );
-  if (inventory && env.INVENTORY_WRITE_ENABLED !== "true")
+  if (inventory && !gates.INVENTORY)
     throw new DomainError(
       "INVENTORY_DISABLED",
       "Inventory writes are disabled by the deployment safety switch.",

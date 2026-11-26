@@ -68,6 +68,7 @@ export async function action({ request }: ActionFunctionArgs) {
       targetShop: textField(form, "targetShop"),
       sourceGid: textField(form, "sourceGid"),
       targetGid: textField(form, "targetGid"),
+      ...(kind === "LOCATION" ? {} : { winner: textField(form, "winner") }),
     });
     return {
       success:
@@ -344,6 +345,30 @@ function Mappings() {
                     ))}
                 </datalist>
               </Field>
+              {kind !== "LOCATION" && (
+                <Field
+                  name="winner"
+                  label="Values that win"
+                  hint="Where the two stores differ when you link them, this store's fields and stock numbers are copied to the other."
+                >
+                  <select
+                    id="winner"
+                    name="winner"
+                    required
+                    disabled={!canManage}
+                    defaultValue=""
+                  >
+                    <option value="">Select store</option>
+                    {[sourceShop, targetShop]
+                      .filter((shop) => !!shop)
+                      .map((shop) => (
+                        <option key={shop} value={shop}>
+                          {shop}
+                        </option>
+                      ))}
+                  </select>
+                </Field>
+              )}
             </div>
             {(sourceGid || targetGid) && (
               <div className="sp-grid" style={{ marginTop: 18 }}>

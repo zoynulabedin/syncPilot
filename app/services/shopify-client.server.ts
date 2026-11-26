@@ -1,35 +1,125 @@
 import type { Session } from "@shopify/shopify-api";
 import prisma from "../db.server";
 import { normalizeShop } from "../domain/guards";
-import { assertWriteGates, SyncError } from "../domain/sync";
+import { SyncError } from "../domain/sync";
+import {
+  GATE_CODES,
+  GATE_MESSAGES,
+  closedGate,
+  requiredGates,
+  type GateRequest,
+} from "../domain/write-gates";
 import { UnreadableSessionError } from "./session-storage.server";
 
 export type GraphQLExecutor = (
   document: string,
   options: { variables?: Record<string, unknown>; signal?: AbortSignal },
 ) => Promise<Response>;
-type RequestOptions = {
-  write?: boolean;
-  inventory?: boolean;
+/**
+ * The stock lane always keeps room in a store's budget: a catalog call waits while
+ * what is left after it would be under 30% of the bucket (WPAS-v2 section 6).
+ */
+export type RequestLane = "stock" | "catalog";
+type RequestOptions = GateRequest & {
+  lane?: RequestLane;
   execute?: GraphQLExecutor;
 };
 /** One store's token and client, through the app that serves it. */
 type OfflineAccess = NonNullable<
   ReturnType<(typeof import("../shopify.server"))["offlineAccess"]>
 >;
+type ThrottleStatus = {
+  currentlyAvailable: number;
+  restoreRate: number;
+  maximumAvailable?: number;
+};
 type Envelope<T> = {
   data?: T;
   errors?: { extensions?: { code?: string } }[];
   extensions?: {
     cost?: {
-      throttleStatus?: { currentlyAvailable: number; restoreRate: number };
+      throttleStatus?: ThrottleStatus;
       requestedQueryCost?: number;
     };
   };
 };
-const budgets = new Map<string, number>();
+/** Per shop, what the last answer said of the bucket, and when (this process only). */
+type Budget = {
+  currentlyAvailable: number;
+  maximumAvailable: number;
+  restoreRate: number;
+  at: number;
+};
+const budgets = new Map<string, Budget>();
+/** What each document asked for last time, by operation; unknown ones are guessed. */
+const costs = new Map<string, number>();
+const UNKNOWN_COST = 100;
+const CATALOG_RESERVE = 0.3;
+const MAX_BUDGET_WAIT_MS = 25_000;
 const wait = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
+const operationName = (document: string) =>
+  /\b(?:query|mutation)\s+([_A-Za-z][_0-9A-Za-z]*)/.exec(document)?.[1] ??
+  "anonymous";
+
+/** How long this call must wait for its lane's share of the bucket. */
+export function budgetWait(
+  budget: Budget | undefined,
+  cost: number,
+  lane: RequestLane,
+  now: number,
+) {
+  if (!budget || budget.restoreRate <= 0) return 0;
+  const available = Math.min(
+    budget.maximumAvailable,
+    budget.currentlyAvailable + ((now - budget.at) / 1000) * budget.restoreRate,
+  );
+  const needed =
+    lane === "catalog"
+      ? cost + CATALOG_RESERVE * budget.maximumAvailable
+      : cost;
+  if (available >= needed) return 0;
+  return Math.min(
+    MAX_BUDGET_WAIT_MS,
+    Math.ceil(((needed - available) / budget.restoreRate) * 1000),
+  );
+}
+
+/** Retry-After in seconds, from a Response or the library's error shapes. */
+function retryAfterHeader(source: unknown) {
+  const headers =
+    source && typeof source === "object" && "headers" in source
+      ? (source as { headers?: unknown }).headers
+      : undefined;
+  let value: unknown;
+  if (headers instanceof Headers) value = headers.get("Retry-After");
+  else if (headers && typeof headers === "object") {
+    const entry = Object.entries(headers).find(
+      ([name]) => name.toLowerCase() === "retry-after",
+    )?.[1];
+    value = Array.isArray(entry) ? entry[0] : entry;
+  }
+  const seconds = Number(value);
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
+}
+function throttled(message: string, retryAfterMs?: number) {
+  const error = new SyncError("THROTTLED", message, true);
+  if (retryAfterMs !== undefined) error.retryAfterMs = retryAfterMs;
+  return error;
+}
+/** From throttleStatus: how long until the bucket holds what this call asked for. */
+function throttleWait(cost: Envelope<unknown>["extensions"]) {
+  const status = cost?.cost?.throttleStatus;
+  const requested = cost?.cost?.requestedQueryCost;
+  if (!status || !(status.restoreRate > 0) || requested === undefined)
+    return undefined;
+  return Math.max(
+    1000,
+    Math.ceil(
+      ((requested - status.currentlyAvailable) / status.restoreRate) * 1000,
+    ),
+  );
+}
 /** The library's calls to the token endpoint take no signal, so this stands in. */
 export const TOKEN_DEADLINE_MS = 15_000;
 /**
@@ -123,6 +213,25 @@ async function refreshWhenDue(
   const seen = await load();
   if (!seen) throw authorizationExpired();
   if (!dueToken(seen)) return seen;
+  // Single flight in this process: the worker's two loops share stores, so calls
+  // that find the same token due share one refresh, and one lock transaction, rather
+  // than queueing a connection each behind the lock.
+  const running = refreshing.get(shop);
+  if (running) return running;
+  const refresh = lockedRefresh(runtime, access, shop, load, dueToken).finally(
+    () => refreshing.delete(shop),
+  );
+  refreshing.set(shop, refresh);
+  return refresh;
+}
+const refreshing = new Map<string, Promise<Session>>();
+function lockedRefresh(
+  runtime: typeof import("../shopify.server"),
+  access: OfflineAccess,
+  shop: string,
+  load: () => Promise<Session | undefined>,
+  dueToken: (session: Session) => string | undefined,
+) {
   return withOfflineTokenLock(shop, async (stillHeld) => {
     // The row again: another process may have renewed it during the wait.
     const stored = await load();
@@ -213,18 +322,39 @@ export async function offlineExecutor(
   }
 }
 
-/** Only accepts an installed shop; callers additionally enforce workspace/actor access. Never returns tokens. */
+/**
+ * Only accepts an installed shop; callers additionally enforce workspace/actor access.
+ * Never returns tokens. Every write is gated here, before any network call, by the
+ * gates its document needs (WRITE_GATES) and any its options add: a mutation that is
+ * not listed is refused, and a mutation sent without options still meets its gates.
+ */
 export async function shopifyRequest<T>(
   shopDomain: string,
   document: string,
   variables: Record<string, unknown> = {},
   options: RequestOptions = {},
 ): Promise<T> {
-  if (options.write) assertWriteGates(options.inventory);
+  const verdict = requiredGates(document, variables, options);
+  if ("refused" in verdict)
+    throw new SyncError(
+      "UNKNOWN_MUTATION",
+      "This mutation is not one SyncPilot may send.",
+    );
+  if (verdict.write) {
+    const closed = closedGate(verdict.gates);
+    if (closed) throw new SyncError(GATE_CODES[closed], GATE_MESSAGES[closed]);
+  }
+  const write = verdict.write;
   const shop = normalizeShop(shopDomain);
   const execute = options.execute ?? (await offlineExecutor(shop));
-  const defer = (budgets.get(shop) ?? 0) - Date.now();
-  if (defer > 0) await wait(Math.min(defer, 5000));
+  const name = operationName(document);
+  const defer = budgetWait(
+    budgets.get(shop),
+    costs.get(name) ?? UNKNOWN_COST,
+    options.lane ?? "catalog",
+    Date.now(),
+  );
+  if (defer > 0) await wait(defer);
   let response: Response;
   try {
     response = await execute(document, {
@@ -240,28 +370,28 @@ export async function shopifyRequest<T>(
         "Shopify access was revoked or required scopes are missing.",
       );
     if (status === 429)
-      throw new SyncError(
-        "THROTTLED",
+      throw throttled(
         "Shopify rate limit reached. The worker will retry.",
-        true,
+        retryAfterHeader((error as { response?: unknown }).response),
       );
     const code =
       typeof error === "object" && error && "body" in error
         ? JSON.stringify((error.body as { errors?: unknown })?.errors ?? {})
         : "";
     if (code.includes("THROTTLED"))
-      throw new SyncError(
-        "THROTTLED",
+      throw throttled(
         "Shopify query cost budget was exhausted.",
-        true,
+        throttleWait(
+          (error as { body?: Envelope<unknown> }).body?.extensions ?? undefined,
+        ),
       );
     throw new SyncError(
-      options.write ? "UNKNOWN_OUTCOME" : "NETWORK_TIMEOUT",
-      options.write
+      write ? "UNKNOWN_OUTCOME" : "NETWORK_TIMEOUT",
+      write
         ? "The mutation outcome is uncertain. Review live state and create a fresh preview."
         : "Shopify did not respond. The worker will retry.",
-      !options.write,
-      !!options.write,
+      !write,
+      write,
     );
   }
   if (response.status === 401 || response.status === 403)
@@ -270,17 +400,16 @@ export async function shopifyRequest<T>(
       "Shopify authorization or a required API scope is missing.",
     );
   if (response.status === 429)
-    throw new SyncError(
-      "THROTTLED",
+    throw throttled(
       "Shopify rate limit reached. The worker will retry.",
-      true,
+      retryAfterHeader(response),
     );
   if (!response.ok)
     throw new SyncError(
       "SHOPIFY_5XX",
       "Shopify returned an unsuccessful response.",
-      !options.write,
-      !!options.write,
+      !write,
+      write,
     );
   let body: Envelope<T>;
   try {
@@ -289,22 +418,22 @@ export async function shopifyRequest<T>(
     throw new SyncError(
       "PARTIAL_GRAPHQL_ERROR",
       "Shopify returned an unreadable response.",
-      !options.write,
-      !!options.write,
+      !write,
+      write,
     );
   }
+  remember(shop, name, body.extensions);
   if (body.errors?.length) {
     if (body.errors.every((error) => error.extensions?.code === "THROTTLED"))
-      throw new SyncError(
-        "THROTTLED",
+      throw throttled(
         "Shopify query cost budget was exhausted.",
-        true,
+        throttleWait(body.extensions),
       );
     throw new SyncError(
       "PARTIAL_GRAPHQL_ERROR",
       "Shopify reported a GraphQL error. No partial data is treated as success.",
       false,
-      !!options.write,
+      write,
     );
   }
   if (!body.data)
@@ -312,22 +441,28 @@ export async function shopifyRequest<T>(
       "PARTIAL_GRAPHQL_ERROR",
       "Shopify response omitted required data.",
       false,
-      !!options.write,
+      write,
     );
-  const budget = body.extensions?.cost?.throttleStatus;
-  if (budget && budget.restoreRate > 0) {
-    const cost = body.extensions?.cost?.requestedQueryCost ?? 100;
-    budgets.set(
-      shop,
-      Date.now() +
-        Math.min(
-          5000,
-          Math.max(
-            0,
-            ((cost - budget.currentlyAvailable) / budget.restoreRate) * 1000,
-          ),
-        ),
-    );
-  }
   return body.data;
+}
+
+/** Keeps what Shopify said of the shop's bucket, and of this document's cost. */
+function remember(
+  shop: string,
+  name: string,
+  extensions: Envelope<unknown>["extensions"],
+) {
+  const status = extensions?.cost?.throttleStatus;
+  const requested = extensions?.cost?.requestedQueryCost;
+  if (typeof requested === "number" && requested >= 0)
+    costs.set(name, requested);
+  if (status && status.restoreRate > 0)
+    budgets.set(shop, {
+      currentlyAvailable: status.currentlyAvailable,
+      maximumAvailable:
+        status.maximumAvailable ??
+        Math.max(status.currentlyAvailable, status.restoreRate * 20),
+      restoreRate: status.restoreRate,
+      at: Date.now(),
+    });
 }

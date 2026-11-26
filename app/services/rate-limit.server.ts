@@ -10,20 +10,44 @@ export const RATE_LIMITS = {
   userRead: 180,
   userWrite: 30,
   shopCatalogWebhook: 1200,
+  shopStockWebhook: 1200,
 } as const;
 const WINDOW_SECONDS = 60;
 const CLEANUP_BATCH = 1000;
 /**
- * High-volume catalog topics, in the form @shopify/shopify-api returns after
- * verification ("products/update" becomes "PRODUCTS_UPDATE"). Lifecycle and
- * compliance topics are deliberately absent so they are never limited.
+ * High-volume topics, in the form @shopify/shopify-api returns after verification
+ * ("products/update" becomes "PRODUCTS_UPDATE"), each with its budget. Stock topics
+ * have a bucket of their own, so a catalog storm or a first copy's echoes cannot 429
+ * a sale's signal. Lifecycle and compliance topics are deliberately absent so they are
+ * never limited.
  */
-export const LIMITED_WEBHOOK_TOPICS: ReadonlySet<string> = new Set([
-  "PRODUCTS_CREATE",
-  "PRODUCTS_UPDATE",
-  "PRODUCTS_DELETE",
-  "INVENTORY_LEVELS_UPDATE",
-]);
+export const WEBHOOK_BUCKETS: Readonly<
+  Record<string, { scope: string; limit: number }>
+> = {
+  PRODUCTS_CREATE: {
+    scope: "webhook:catalog",
+    limit: RATE_LIMITS.shopCatalogWebhook,
+  },
+  PRODUCTS_UPDATE: {
+    scope: "webhook:catalog",
+    limit: RATE_LIMITS.shopCatalogWebhook,
+  },
+  PRODUCTS_DELETE: {
+    scope: "webhook:catalog",
+    limit: RATE_LIMITS.shopCatalogWebhook,
+  },
+  INVENTORY_LEVELS_UPDATE: {
+    scope: "webhook:stock",
+    limit: RATE_LIMITS.shopStockWebhook,
+  },
+  INVENTORY_ITEMS_UPDATE: {
+    scope: "webhook:stock",
+    limit: RATE_LIMITS.shopStockWebhook,
+  },
+};
+export const LIMITED_WEBHOOK_TOPICS: ReadonlySet<string> = new Set(
+  Object.keys(WEBHOOK_BUCKETS),
+);
 const actorRequests = new WeakMap<Request, Promise<void>>();
 
 export function rateLimitKey(scope: string, identity: string) {
@@ -117,13 +141,14 @@ export async function enforceWebhookLimit(
   webhook: { shop: string; topic: string },
   db: Database = prisma,
 ) {
-  if (!LIMITED_WEBHOOK_TOPICS.has(webhook.topic)) return;
+  const bucket = WEBHOOK_BUCKETS[webhook.topic];
+  if (!bucket) return;
   // The shop is the unsigned, unnormalized X-Shopify-Shop-Domain header, so
   // key it as requireActor does; varying its case must not open a new bucket.
   await consumeRateLimit(
-    "webhook:catalog",
+    bucket.scope,
     webhook.shop.trim().toLowerCase(),
-    RATE_LIMITS.shopCatalogWebhook,
+    bucket.limit,
     db,
   );
 }

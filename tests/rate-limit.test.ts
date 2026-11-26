@@ -150,11 +150,29 @@ describe("shared request budgets", () => {
     for (let i = 0; i < RATE_LIMITS.shopCatalogWebhook; i++)
       await enforceWebhookLimit({ shop: busy, topic: "PRODUCTS_UPDATE" }, db);
     const limited = await enforceWebhookLimit(
-      { shop: busy, topic: "INVENTORY_LEVELS_UPDATE" },
+      { shop: busy, topic: "PRODUCTS_DELETE" },
       db,
     ).catch((error: unknown) => error);
     expect(status(limited)).toBe(429);
     expect((limited as Response).headers.get("Retry-After")).toBe("60");
+    // A catalog storm leaves a sale's signal its own budget.
+    for (const topic of ["INVENTORY_LEVELS_UPDATE", "INVENTORY_ITEMS_UPDATE"])
+      await expect(
+        enforceWebhookLimit({ shop: busy, topic }, db),
+      ).resolves.toBeUndefined();
+    for (let i = 2; i < RATE_LIMITS.shopStockWebhook; i++)
+      await enforceWebhookLimit(
+        { shop: busy, topic: "INVENTORY_LEVELS_UPDATE" },
+        db,
+      );
+    expect(
+      status(
+        await enforceWebhookLimit(
+          { shop: busy, topic: "INVENTORY_ITEMS_UPDATE" },
+          db,
+        ).catch((error: unknown) => error),
+      ),
+    ).toBe(429);
     await expect(
       enforceWebhookLimit(
         { shop: "quiet.myshopify.com", topic: "PRODUCTS_DELETE" },
@@ -218,6 +236,7 @@ describe("shared request budgets", () => {
       "products/update",
       "products/delete",
       "inventory_levels/update",
+      "inventory_items/update",
     ])
       expect(LIMITED_WEBHOOK_TOPICS.has(await verifiedTopic(header))).toBe(
         true,

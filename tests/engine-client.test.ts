@@ -4,6 +4,9 @@ import {
   type GraphQLExecutor,
 } from "../app/services/shopify-client.server";
 const shop = "client-test.myshopify.com";
+const PRODUCT_UPDATE = `mutation SyncPilotProductUpdate($product: ProductUpdateInput!) {
+  productUpdate(product: $product) { product { id } userErrors { field message } }
+}`;
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -15,7 +18,12 @@ describe("Shopify client response semantics", () => {
     vi.stubEnv("SYNC_WRITE_ENABLED", "false");
     const execute = vi.fn<GraphQLExecutor>();
     await expect(
-      shopifyRequest(shop, "mutation {}", {}, { write: true, execute }),
+      shopifyRequest(
+        shop,
+        PRODUCT_UPDATE,
+        {},
+        { write: true, trigger: "owner", execute },
+      ),
     ).rejects.toMatchObject({ code: "WRITES_DISABLED" });
     expect(execute).not.toHaveBeenCalled();
   });
@@ -48,7 +56,12 @@ describe("Shopify client response semantics", () => {
       .fn<GraphQLExecutor>()
       .mockRejectedValue(new Error("transport interrupted"));
     await expect(
-      shopifyRequest(shop, "mutation {}", {}, { write: true, execute: lost }),
+      shopifyRequest(
+        shop,
+        PRODUCT_UPDATE,
+        {},
+        { write: true, trigger: "owner", execute: lost },
+      ),
     ).rejects.toMatchObject({
       code: "UNKNOWN_OUTCOME",
       retryable: false,
