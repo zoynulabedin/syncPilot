@@ -42,6 +42,7 @@ import { otherSide, productSides, shopOfSide, type Side } from "../domain/sides"
 import { SyncError } from "../domain/sync";
 import { writeGates } from "../domain/write-gates";
 import { databaseNow } from "./database-clock.server";
+import { deleteSeen, rearmDeletes } from "./delete-flow.server";
 import {
   holdSide,
   lockAutomation,
@@ -72,8 +73,8 @@ const SIDES = ["A", "B"] as const;
  * write); otherwise it reads the other side, decides each field, reserves guard units
  * and writes, each mutation inside the three steps of "Every mutation". No transaction
  * stays open across a Shopify call. Variants (package 5) and images (package 6) join
- * here later; creates and deletes never happen in a pass: a gone product goes to
- * DELETE_HELD until package 7.
+ * here later; creates and deletes never happen in a pass: a gone product enters the
+ * delete flow (package 7), whose own job decides at the due time.
  */
 
 /** A read older than this side's own last write is not believed, up to 3 tries 5 s apart. */
@@ -739,9 +740,9 @@ async function stopSide(state: State, side: Side, error: ShopMismatch) {
 }
 
 /**
- * A product missing on one side (5.5 stage 1, cut short until package 7): proven gone
- * by `nodes` with that store's own token, the link goes to DELETE_HELD. Nothing is
- * deleted in the other store. In OBSERVING it only logs WOULD_DELETE.
+ * A product missing on one side (5.5 stage 1): proven gone by `nodes` with that store's
+ * own token, the link enters the delete flow (delete-flow.server.ts), which waits out the
+ * grace and decides at the due time. In OBSERVING it only logs WOULD_DELETE.
  */
 async function gone(state: State, side: Side): Promise<Outcome> {
   const { ctx } = state;
@@ -769,33 +770,27 @@ async function gone(state: State, side: Side): Promise<Outcome> {
       gid: ctx.gids[side],
       version: ctx.versionTag,
     });
-  const switches = writeGates();
-  const approval =
-    side === "A" ? ctx.automation.deleteAtoB : ctx.automation.deleteBtoA;
   try {
     await prisma.$transaction(async (tx) => {
       const now = await databaseNow(tx);
       await fence(tx, ctx, state.versions);
-      await tx.productMapping.update({
-        where: { id: ctx.link.id },
-        data: {
-          state: "DELETE_HELD",
-          deletedSide: side,
-          deleteGatesOpenAtSeen: switches.DELETE && !!approval,
-        },
-      });
-      await markProcessed(tx, ctx);
-      await tx.auditEvent.create({
-        data: {
+      // ---- Package 7: the delete flow takes the gone product here (5.5 stage 1). ----
+      await deleteSeen(
+        tx,
+        {
+          automationId: ctx.automation.id,
+          pair: ctx.pair,
+          link: ctx.link,
+          side,
+          bases: { A: currentBase(state, "A"), B: currentBase(state, "B") },
+          tagBase: currentTagBase(state),
+          trigger: ctx.trigger,
           actor: "system:pass",
-          shopDomain: shopOfSide(ctx.pair, side),
-          workspaceId: ctx.link.workspaceId,
-          action: "PRODUCT_DELETE_HELD",
-          resourceType: "ProductMapping",
-          resourceId: ctx.link.id,
-          details: { side, gid: ctx.gids[side], seenAt: now.toISOString() },
         },
-      });
+        now,
+      );
+      // ---- End of package 7's hunk. ----
+      await markProcessed(tx, ctx);
     });
   } catch (error) {
     if (error instanceof Fenced) return reschedule(ctx, 1000, "FENCED");
@@ -1712,7 +1707,11 @@ async function runPass(
 ): Promise<void | typeof STOPPED> {
   const ctx = await loadContext(job, workerId);
   // A pass acts only on an ACTIVE link with LinkSide rows; anything else ends it.
-  if (!ctx || ctx.link.state !== "ACTIVE") return;
+  if (!ctx || ctx.link.state !== "ACTIVE") {
+    // Package 7: except that a waiting or deleting link with no live delete job gets one.
+    if (job.linkId) await rearmDeletes(await databaseNow(), job.linkId);
+    return;
+  }
   const state: State = {
     ctx,
     versions: { A: ctx.rows.A.baseVersion, B: ctx.rows.B.baseVersion },

@@ -112,6 +112,23 @@ export async function purgeSyncRows(at?: Date) {
         })
       ).count,
   );
+  // Package 7: the archive expires after 1 year. A delete still in progress keeps its row,
+  // because no saved product data means no delete; a row whose link left the delete flow
+  // some other way (Stop syncing) goes like a finished one.
+  counts.productArchive = await inBatches(
+    () => prisma.$queryRaw<{ id: string }[]>`
+      SELECT a.id FROM "ProductArchive" a
+      WHERE COALESCE(a."appliedAt", a."seenAt") < ${before(now, 365)}
+        AND (a.status IN ('APPLIED','BOTH_GONE','KEPT','CANCELLED')
+          OR NOT EXISTS (SELECT 1 FROM "ProductMapping" m WHERE m.id = a."productMappingId"
+            AND m.state IN ('DELETE_WAIT','DELETING','DELETE_HELD')))
+      LIMIT ${BATCH}`,
+    (ids) => prisma.$executeRaw`
+      DELETE FROM "ProductArchive" a WHERE a.id IN (${Prisma.join(ids)})
+        AND (a.status IN ('APPLIED','BOTH_GONE','KEPT','CANCELLED')
+          OR NOT EXISTS (SELECT 1 FROM "ProductMapping" m WHERE m.id = a."productMappingId"
+            AND m.state IN ('DELETE_WAIT','DELETING','DELETE_HELD')))`,
+  );
   return counts;
 }
 

@@ -40,6 +40,7 @@ const PAGES = [
   "/app/automatic-sync",
   "/app/activity",
   "/app/conflicts",
+  "/app/deleted-products",
   "/app/reconciliation",
   "/app/settings",
   "/app/help",

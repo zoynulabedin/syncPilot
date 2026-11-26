@@ -40,6 +40,7 @@ const PAGES = [
   { to: "/app/automatic-sync", label: "Automatic sync" },
   { to: "/app/activity", label: "Activity" },
   { to: "/app/conflicts", label: "Conflicts & approvals" },
+  { to: "/app/deleted-products", label: "Deleted products" },
   { to: "/app/reconciliation", label: "Reconciliation" },
   { to: "/app/settings", label: "Settings & audit" },
   { to: "/app/help", label: "Help" },

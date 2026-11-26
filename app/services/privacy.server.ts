@@ -81,6 +81,7 @@ export const ERASURE_COVERAGE = {
     "SkuClaim",
     "GuardCounter",
     "FirstCopyRun",
+    "ProductArchive",
   ],
   byShop: [
     "ShopConnection",
@@ -180,6 +181,10 @@ async function eligibility(
     tx.stockOp.findMany({ where: { shopDomain: shop }, ...distinct }),
     tx.stockKey.findMany({
       where: { sides: { some: { shopDomain: shop } } },
+      ...distinct,
+    }),
+    tx.productArchive.findMany({
+      where: { OR: [{ deletedFromShop: shop }, { survivorShop: shop }] },
       ...distinct,
     }),
   ]);
@@ -290,6 +295,11 @@ export async function processPrivacyRequest(id: string) {
       await tx.skuClaim.deleteMany({ where: workspace });
       await tx.guardCounter.deleteMany({ where: workspace });
       await tx.firstCopyRun.deleteMany({ where: workspace });
+      await tx.productArchive.deleteMany({
+        where: {
+          OR: [workspace, { deletedFromShop: shop }, { survivorShop: shop }],
+        },
+      });
       await tx.shopStockHealth.deleteMany({ where: { shopDomain: shop } });
       await tx.productMapping.deleteMany({ where: workspace });
       await tx.variantMapping.deleteMany({ where: workspace });

@@ -36,7 +36,10 @@ export default function Privacy() {
         Mechanical sync records are removed whatever that setting says: settled
         change markers and finished write records after 7 days, rate counters
         after 2 days, processed webhook receipts and finished sync jobs after 30
-        days, and catalog import runs beyond the last three per store.
+        days, and catalog import runs beyond the last three per store. The last
+        copy of a deleted product (its text, variants, prices, stock and image
+        addresses, never the images) is kept for 1 year, whatever that setting
+        says, and goes with the store on erasure.
       </p>
       <p>
         Shopify privacy deliveries are authenticated. Customer requests record

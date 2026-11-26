@@ -422,6 +422,30 @@ export async function turnOffRows(
       ],
     },
   });
+  // Package 7: pending deletes are dropped and logged; their archive rows become CANCELLED.
+  const dropped = links
+    .filter((link) => ["DELETE_WAIT", "DELETE_HELD"].includes(link.state))
+    .map((link) => link.id);
+  if (dropped.length) {
+    await tx.productArchive.updateMany({
+      where: {
+        productMappingId: { in: dropped },
+        status: { in: ["WAITING", "SAVED", "HELD"] },
+      },
+      data: { status: "CANCELLED" },
+    });
+    await tx.auditEvent.create({
+      data: {
+        actor: "system:turn-off",
+        shopDomain: pair.sourceShop,
+        workspaceId: automation.workspaceId,
+        action: "PENDING_DELETES_DROPPED",
+        resourceType: "PairAutomation",
+        resourceId: automation.id,
+        details: { links: dropped },
+      },
+    });
+  }
   for (const link of links)
     await tx.productMapping.update({
       where: { id: link.id },
@@ -486,6 +510,7 @@ export async function turnOffRows(
     keys,
     jobs: jobs.count,
     conflicts: conflicts.count,
+    deletesDropped: dropped.length,
   };
 }
 
@@ -678,6 +703,11 @@ export async function adoptPairRows(
     data: { workspaceId: to },
   });
   await tx.guardCounter.updateMany({
+    where: { workspaceId: from },
+    data: { workspaceId: to },
+  });
+  // Package 7: the archive moves with its links (4.7).
+  await tx.productArchive.updateMany({
     where: { workspaceId: from },
     data: { workspaceId: to },
   });

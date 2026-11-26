@@ -937,3 +937,27 @@ model FirstCopyRun {
   finishedAt  DateTime?
   lastError   String?
 }
+
+// ---- Two-way sync, deletes (WPAS-v2 section 7, package 7) ----
+
+/// The last copy of a product the delete flow removes (5.5): text fields, variants, and
+/// each image's URL, alt and position. No image bytes. Read only through workspace-scoped
+/// actions; a plain id, like the other new tables, because erasure deletes it by hand.
+model ProductArchive {
+  id               String    @id @default(cuid())
+  workspaceId      String
+  productMappingId String
+  linkKey          String
+  deletedFromShop  String
+  survivorShop     String?
+  seenAt           DateTime
+  dueAt            DateTime?
+  appliedAt        DateTime?
+  status           String    @default("WAITING") // WAITING SAVED APPLIED KEPT BOTH_GONE HELD (the link is DELETE_HELD) CANCELLED (the product existed after all, or Turn off dropped the delete)
+  lastCopy         Json? // text fields, variants, and each image's URL, alt and position
+  otherSideBase    Json?
+  editedSinceBase  Json?
+
+  @@index([workspaceId, seenAt])
+  @@index([productMappingId])
+}
