@@ -37,6 +37,31 @@ type Script = {
   operation: string;
   apply: (a: FakeProduct) => void;
   check: (a: FakeProduct, b: FakeProduct) => boolean;
+  /** A change settled before the crash is armed. */
+  setup?: (a: FakeProduct) => void;
+  /** Only this write crashes, the nth time it reaches the point. */
+  op?: string;
+  nth?: number;
+  /** The operation's calls to B when every write lands once. */
+  sends?: number;
+  /** Arms the fault later, when it must not meet the operation's first call. */
+  arm?: (fault: () => void) => void;
+};
+
+const stampKey = (item: { width: number; height: number; fileSize: number }) =>
+  `${item.width}x${item.height}-${item.fileSize}`;
+/** B's variant shows the twin of A's second image. */
+const variantMoved = (a: FakeProduct, b: FakeProduct) => {
+  const shown = b.media!.find((m) => m.id === b.variants[0].media);
+  return !!shown && stampKey(shown) === stampKey(a.media![1]);
+};
+/** B holds A's images, every one READY: the staged fallback's copy landed. */
+const fellBack = (a: FakeProduct, b: FakeProduct) =>
+  JSON.stringify(stamps(a)) === JSON.stringify(stamps(b)) &&
+  b.media!.every((m) => m.status === "READY");
+const failingAdd = (a: FakeProduct) => {
+  media.failDownloadNext = 1;
+  a.media = [...a.media!, image({ alt: "Fallback" })];
 };
 const SCRIPTS: Record<string, Script> = {
   add: {
@@ -75,6 +100,71 @@ const SCRIPTS: Record<string, Script> = {
     },
     check: (a, b) => JSON.stringify(stamps(a)) === JSON.stringify(stamps(b)),
   },
+  replace: {
+    images: 1,
+    fault: "SyncPilotFileReferences",
+    operation: "SyncPilotFileReferences",
+    apply: (a) => {
+      Object.assign(a.media![0], {
+        width: 1200,
+        height: 900,
+        fileSize: 777,
+        url: "https://cdn.test/files/1200x900-777-1.jpg",
+      });
+    },
+    check: (a, b) => JSON.stringify(stamps(a)) === JSON.stringify(stamps(b)),
+  },
+  detach: {
+    images: 2,
+    fault: "SyncPilotVariantMediaDetach",
+    operation: "SyncPilotVariantMediaDetach",
+    setup: (a) => {
+      a.variants[0].media = a.media![0].id;
+    },
+    apply: (a) => {
+      a.variants[0].media = a.media![1].id;
+    },
+    check: variantMoved,
+  },
+  attach: {
+    images: 2,
+    fault: "SyncPilotVariantMediaAttach",
+    operation: "SyncPilotVariantMediaAttach",
+    setup: (a) => {
+      a.variants[0].media = a.media![0].id;
+    },
+    apply: (a) => {
+      a.variants[0].media = a.media![1].id;
+    },
+    check: variantMoved,
+  },
+  // The staged fallback: the add's download fails, the failed image is removed with
+  // fileDelete, and the bytes are uploaded and added again.
+  "staged delete": {
+    images: 1,
+    fault: "SyncPilotFileDelete",
+    operation: "SyncPilotFileDelete",
+    op: "delete",
+    apply: failingAdd,
+    check: fellBack,
+  },
+  "staged add": {
+    images: 1,
+    fault: "addImage",
+    operation: "SyncPilotProductFields",
+    op: "add",
+    nth: 2,
+    sends: 2,
+    arm: (fault) => {
+      fake.before = (call) => {
+        if (call.operation !== "SyncPilotStagedUpload") return;
+        fake.before = undefined;
+        fault();
+      };
+    },
+    apply: failingAdd,
+    check: fellBack,
+  },
 };
 
 describe.skipIf(!process.env.TEST_DATABASE_URL)(
@@ -101,11 +191,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         for (const outcome of OUTCOMES)
           it(`${name}: a crash at ${point}, the write ${outcome}`, async () => {
             const { f, a, b, link } = await linkedImages(clock, script.images);
+            if (script.setup) {
+              script.setup(fake.get(f.a, a.id)!);
+              await fake.edit(f.a, a.id, {});
+              await settle(clock);
+            }
             const before = fake.calls.length;
-            if (outcome !== "landed") media.fault(script.fault, outcome);
+            if (outcome !== "landed")
+              (script.arm ?? ((fault) => fault()))(() => media.fault(script.fault, outcome));
             let crashed = false;
-            imageHooks.effect = (at) => {
-              if (at !== point || crashed) return;
+            let reached = 0;
+            imageHooks.effect = (at, op) => {
+              if (at !== point || crashed || (script.op && op !== script.op)) return;
+              if (++reached < (script.nth ?? 1)) return;
               crashed = true;
               throw new Crash(at);
             };
@@ -160,7 +258,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
                   (script.operation !== "SyncPilotProductFields" ||
                     Array.isArray(call.variables.media)),
               ).length;
-            expect(sent).toBe(outcome === "lostRequest" ? 2 : 1);
+            expect(sent).toBe((script.sends ?? 1) + (outcome === "lostRequest" ? 1 : 0));
             expect(imageWrites(f.a)).toEqual([]);
             expect(named("SyncPilotProductFields", f.a)).toEqual([]);
           });

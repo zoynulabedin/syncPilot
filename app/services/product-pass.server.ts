@@ -1709,8 +1709,16 @@ async function finish(state: State) {
 
 // ---- Package 6: what the image step (image-pass.server.ts) uses of this pass ----
 
-/** The loop stop's round count for writes outside stepOne (5.4 Loop stop). */
-async function roundsExceeded(tx: Tx, ctx: Context, now: Date) {
+/**
+ * The loop stop for writes outside stepOne (5.4 Loop stop): the round count, and one image
+ * value flipping 3 times, as for fields. `sent` is the image write about to go.
+ */
+async function roundsExceeded(
+  tx: Tx,
+  ctx: Context,
+  now: Date,
+  sent?: Record<string, unknown>,
+) {
   const resumed = await tx.syncConflict.findFirst({
     where: {
       workspaceId: ctx.link.workspaceId,
@@ -1725,10 +1733,30 @@ async function roundsExceeded(tx: Tx, ctx: Context, now: Date) {
   );
   const recent = await tx.writeIntent.findMany({
     where: { productMappingId: ctx.link.id, startedAt: { gte: since } },
-    select: { id: true, jobId: true },
+    select: { id: true, jobId: true, kind: true, sent: true, startedAt: true },
   });
   const rounds = new Set([...recent.map((i) => i.jobId ?? i.id), ctx.job.id]);
-  if (rounds.size <= LOOP_ROUNDS) return false;
+  // An image write's value: field `op:rowId` (or `op:variantRow`), value its value,
+  // target order or media.
+  const imageValue = (
+    round: string,
+    at: Date,
+    raw: unknown,
+  ): SentValue[] => {
+    const image = (raw ?? {}) as Record<string, unknown>;
+    const value =
+      image.value !== undefined ? image.value : image.target !== undefined ? image.target : image.media;
+    if (typeof image.op !== "string" || value === undefined) return [];
+    const of = image.rowId ?? image.variantRow;
+    return [{ round, at, field: of ? `${image.op}:${String(of)}` : image.op, value }];
+  };
+  const flips = [
+    ...recent
+      .filter((intent) => intent.kind === "MEDIA")
+      .flatMap((intent) => imageValue(intent.jobId ?? intent.id, intent.startedAt, intent.sent)),
+    ...(sent ? imageValue(ctx.job.id, now, sent) : []),
+  ];
+  if (rounds.size <= LOOP_ROUNDS && !loopSuspected(flips)) return false;
   await tx.productMapping.update({
     where: { id: ctx.link.id },
     data: { state: "HELD", holdReason: "LOOP_SUSPECTED" },
@@ -1772,7 +1800,7 @@ function passHandle(state: State): PassHandle {
     stage: (side, key, value) => {
       state.pending.base[side][key] = value;
     },
-    writeStep: (work) =>
+    writeStep: (work, sent) =>
       prisma.$transaction(async (tx) => {
         const now = await databaseNow(tx);
         const automation = await lockAutomation(tx, ctx.automation.id);
@@ -1790,7 +1818,7 @@ function passHandle(state: State): PassHandle {
         if (!(await ownerActive(tx, automation, ctx.pair)))
           return { go: false, reason: "OWNER_INACTIVE" } as const;
         await savePending(tx, state, now);
-        if (await roundsExceeded(tx, ctx, now))
+        if (await roundsExceeded(tx, ctx, now, sent))
           return { go: false, reason: "LOOP" } as const;
         return { go: true, value: await work(tx, now) } as const;
       }),
