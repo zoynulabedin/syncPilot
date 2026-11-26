@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import type { Prisma, ProductMapping, StorePair } from "@prisma/client";
+﻿import { randomUUID } from "node:crypto";
+import { Prisma, type ProductMapping, type StorePair } from "@prisma/client";
 import { DomainError } from "../domain/guards";
 import {
   locationSides,
@@ -9,6 +9,7 @@ import {
   variantSides,
   type Side,
 } from "../domain/sides";
+import { linkBases } from "../domain/product-merge";
 import type { StockRead } from "../domain/stock-sync";
 import { SyncError } from "../domain/sync";
 import {
@@ -16,6 +17,7 @@ import {
   PRODUCT_VARIANTS_QUERY,
   RESOURCES_QUERY,
 } from "../domain/sync-operations";
+import { readMediaOrder, readProductCore } from "./product-reads.server";
 import { shopifyRequest } from "./shopify-client.server";
 import {
   liveKeysOf,
@@ -31,8 +33,9 @@ type Tx = Prisma.TransactionClient;
  * read live, each with its own store's token; variants paired by option values into
  * VariantMapping rows in pair orientation; and a SEEDING key for each paired, tracked
  * variant at each mapped location, with the owner's winner as X and the other store's
- * live number as `seedKnownOther`. The product half (LinkSide rows and bases) is
- * package 3's. No Shopify call is made inside a transaction.
+ * live number as `seedKnownOther`. The product half (package 3) writes one LinkSide per
+ * side with its base, so the winner's fields cross at the next pass. No Shopify call is
+ * made inside a transaction.
  */
 
 export type LiveVariant = {
@@ -240,7 +243,29 @@ async function linkRow(
         .join(" and ")}. Stop syncing it first, or link it from that row.`,
       409,
     );
-  return tx.productMapping.update({ where: { id: holder.id }, data: columns });
+  // A reused row starts clean: nothing of an earlier copy or delete is read again.
+  // Retired GIDs stay retired, so a late delivery for a dead product never reaches
+  // the new-product path; only the two products linked now leave the list.
+  const linked = new Set<string>([gids.A, gids.B]);
+  const stillRetired = (
+    Array.isArray(holder.retiredGids) ? holder.retiredGids : []
+  ).filter(
+    (gid): gid is string => typeof gid === "string" && !linked.has(gid),
+  );
+  return tx.productMapping.update({
+    where: { id: holder.id },
+    data: {
+      ...columns,
+      copyStartedAt: null,
+      copySentAt: null,
+      firstCopyRunId: null,
+      lastError: null,
+      deleteDueAt: null,
+      deletedSide: null,
+      deleteGatesOpenAtSeen: null,
+      retiredGids: stillRetired.length ? stillRetired : Prisma.DbNull,
+    },
+  });
 }
 
 type Paired = Record<Side, LiveVariant>;
@@ -318,22 +343,47 @@ export async function linkVariants(
       state: "ACTIVE",
       verifiedAt: now,
     };
+    // A row in pair orientation holding either variant blocks this row's unique
+    // indexes (VariantMapping_source_target_unique, VariantMapping_target_source_unique).
+    const blocks = (row: (typeof holders)[number]) =>
+      row.sourceShopDomain === pair.sourceShop &&
+      row.targetShopDomain === pair.targetShop &&
+      (row.sourceVariantGid === variants.A.id ||
+        row.targetVariantGid === variants.B.id);
+    // This link's own row is rebound; failing that, a blocking row no link ever held.
     const [keep, ...stale] = [
       ...holders.filter((row) => row.productMappingId === link.id),
-      ...holders.filter((row) => row.productMappingId !== link.id),
+      ...holders.filter((row) => !row.productMappingId && blocks(row)),
+      ...holders.filter(
+        (row) =>
+          row.productMappingId !== link.id &&
+          !(!row.productMappingId && blocks(row)),
+      ),
     ];
-    // Rows that held one of these variants and belong to no live link give it up.
+    const reboundable =
+      keep && (keep.productMappingId === link.id || !keep.productMappingId);
+    if (keep && !reboundable) stale.unshift(keep);
+    // Rows that held one of these variants and belong to no live link give it up: they
+    // become REMOVED, keeping their last copy, and are deleted only where they would
+    // otherwise block this row's unique indexes.
     if (stale.length) {
-      const ids = stale.map((row) => row.id);
       await retireKeys(
         tx,
-        await liveKeysOf(tx, { variantMappingIds: ids }),
+        await liveKeysOf(tx, { variantMappingIds: stale.map((row) => row.id) }),
         now,
       );
-      await tx.variantMapping.deleteMany({ where: { id: { in: ids } } });
+      const blocking = stale.filter(blocks).map((row) => row.id);
+      if (blocking.length)
+        await tx.variantMapping.deleteMany({ where: { id: { in: blocking } } });
+      const kept = stale.filter((row) => !blocks(row)).map((row) => row.id);
+      if (kept.length)
+        await tx.variantMapping.updateMany({
+          where: { id: { in: kept }, state: { not: "REMOVED" } },
+          data: { state: "REMOVED" },
+        });
     }
     let row;
-    if (keep) {
+    if (keep && reboundable) {
       await retireKeys(
         tx,
         await liveKeysOf(tx, { variantMappingIds: [keep.id] }),
@@ -387,6 +437,15 @@ export async function linkVariants(
   return { variants: rows.length, keys };
 }
 
+/** One side's product as the link transaction reads it: fields, tags and media order. */
+async function readLinkedProduct(shop: string, gid: string) {
+  const [core, mediaOrder] = await Promise.all([
+    readProductCore(shop, gid),
+    readMediaOrder(shop, gid),
+  ]);
+  return core && mediaOrder ? { ...core, mediaOrder } : null;
+}
+
 /** Reads for a manual product link, all before the transaction. */
 export async function readProductLink(
   pair: StorePair,
@@ -395,15 +454,17 @@ export async function readProductLink(
   winner: Side,
   db: Pick<Tx, "locationMapping">,
 ) {
-  const [a, b] = await Promise.all([
+  const [a, b, productA, productB] = await Promise.all([
     readProductVariants(pair.sourceShop, gids.A),
     readProductVariants(pair.targetShop, gids.B),
+    readLinkedProduct(pair.sourceShop, gids.A),
+    readLinkedProduct(pair.targetShop, gids.B),
   ]);
-  for (const [variants, side] of [
-    [a, "A"],
-    [b, "B"],
+  for (const [variants, product, side] of [
+    [a, productA, "A"],
+    [b, productB, "B"],
   ] as const)
-    if (!variants)
+    if (!variants || !product)
       throw new DomainError(
         "PRODUCT_NOT_FOUND",
         `That product no longer exists in ${shopOfSide(pair, side)}.`,
@@ -417,10 +478,102 @@ export async function readProductLink(
     pairs,
     locations,
   );
-  return { pairs, levels, locations };
+  return {
+    pairs,
+    levels,
+    locations,
+    products: { A: productA!, B: productB! },
+  };
 }
 
-/** The manual product link's transaction: the row, its variant rows and its keys. */
+type LinkedProduct = NonNullable<Awaited<ReturnType<typeof readLinkedProduct>>>;
+
+/**
+ * The product half of the link transaction (5.1): one LinkSide per side with its base,
+ * the shared tag base, and one AUTO_OVERWRITE row (resolution OWNER_LINK) for each field
+ * that differs, so the next pass sees a change on the winner's side only and writes the
+ * winner's value. A row that already has LinkSide rows has them rebound and their bases
+ * replaced; its open intents are closed, because the bases now come from a fresh read.
+ * Then a pass carrying trigger owner, so the winner's values cross even with AUTOMATIC off.
+ */
+export async function linkProductSides(
+  tx: Tx,
+  input: {
+    workspaceId: string;
+    pair: StorePair;
+    link: ProductMapping;
+    winner: Side;
+    products: Record<Side, LinkedProduct>;
+  },
+  now: Date,
+) {
+  const { workspaceId, pair, link, winner, products } = input;
+  const { base, tagBase, overwrites } = linkBases(
+    { A: products.A.fields, B: products.B.fields },
+    { A: products.A.tags, B: products.B.tags },
+    winner,
+  );
+  for (const side of ["A", "B"] as const) {
+    const data = {
+      shopDomain: shopOfSide(pair, side),
+      base: { ...base[side], mediaOrder: products[side].mediaOrder },
+      lastReadUpdatedAt: products[side].updatedAt
+        ? new Date(products[side].updatedAt!)
+        : null,
+      lastWriteUpdatedAt: null,
+      lastDeliveryUpdatedAt: null,
+      lastCatalogHash: null,
+      lastStockHash: null,
+      mediaJobId: null,
+      rejected: {},
+    };
+    await tx.linkSide.upsert({
+      where: { productMappingId_side: { productMappingId: link.id, side } },
+      create: { productMappingId: link.id, side, ...data },
+      update: { ...data, baseVersion: { increment: 1 } },
+    });
+  }
+  await tx.productMapping.update({
+    where: { id: link.id },
+    data: { tagBase },
+  });
+  await tx.writeIntent.updateMany({
+    where: { productMappingId: link.id, status: "PENDING" },
+    data: { status: "NOT_APPLIED", resolvedAt: now },
+  });
+  for (const overwrite of overwrites)
+    await tx.syncConflict.create({
+      data: {
+        workspaceId,
+        code: "AUTO_OVERWRITE",
+        status: "RESOLVED",
+        resolvedAt: now,
+        resolution: "OWNER_LINK",
+        resourceId: link.id,
+        field: overwrite.field,
+        sourceValue: overwrite.A as Prisma.InputJsonValue,
+        targetValue: overwrite.B as Prisma.InputJsonValue,
+        details: { link: link.id, winner, landed: null },
+      },
+    });
+  await tx.syncJob.create({
+    data: {
+      idempotencyKey: `pass:${link.id}:link:owner:${randomUUID()}`,
+      workspaceId,
+      policyId: "",
+      operation: "PRODUCT_PASS",
+      sourceShop: pair.sourceShop,
+      targetShop: pair.targetShop,
+      lane: 0,
+      linkId: link.id,
+      availableAt: now,
+      payload: { trigger: "owner", ownerAt: now.toISOString(), full: true },
+    },
+  });
+  return { fields: overwrites.length };
+}
+
+/** The manual product link's transaction: the row, its sides and bases, variant rows and keys. */
 export async function linkProduct(
   tx: Tx,
   input: {
@@ -439,6 +592,17 @@ export async function linkProduct(
     input.gids,
     now,
   );
+  const sides = await linkProductSides(
+    tx,
+    {
+      workspaceId: input.workspaceId,
+      pair: input.pair,
+      link,
+      winner: input.winner,
+      products: input.reads.products,
+    },
+    now,
+  );
   const result = await linkVariants(
     tx,
     {
@@ -452,7 +616,7 @@ export async function linkProduct(
     },
     now,
   );
-  return { link, ...result };
+  return { link, ...result, overwritten: sides.fields };
 }
 
 /** The live link holding both products, for a manual variant row. */

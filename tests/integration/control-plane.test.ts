@@ -61,6 +61,26 @@ const shopify = vi.hoisted(() => ({
   request: vi.fn(
     async (_shop: string, doc: string, variables: Record<string, unknown>) => {
       const id = String(variables.id);
+      // The product half of the link (package 3) reads each product's fields and media.
+      if (doc.includes("SyncPilotProductCore"))
+        return {
+          shop: { myshopifyDomain: _shop },
+          product: {
+            id,
+            title: "Product",
+            handle: "product",
+            status: "ACTIVE",
+            tags: [],
+            updatedAt: "2026-11-01T00:00:00Z",
+          },
+        };
+      if (doc.includes("SyncPilotProductMedia"))
+        return {
+          product: {
+            id,
+            media: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } },
+          },
+        };
       if (!doc.includes("SyncPilotProductVariants"))
         throw new Error("Unexpected synthetic GraphQL operation");
       return {
