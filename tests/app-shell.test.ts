@@ -34,17 +34,18 @@ const PAGES = [
   "/app/stores",
   "/app/products",
   "/app/inventory",
-  "/app/stock-pools",
+  "/app/stock",
   "/app/mappings",
-  "/app/rules",
+  "/app/links",
   "/app/automatic-sync",
   "/app/activity",
   "/app/conflicts",
   "/app/deleted-products",
-  "/app/reconciliation",
   "/app/settings",
   "/app/help",
 ];
+/** Hidden from the menu, not removed (WPAS-v2 section 9). */
+const HIDDEN = ["/app/stock-pools", "/app/rules", "/app/reconciliation"];
 
 async function render(
   loaderResult: () => unknown,
@@ -141,6 +142,10 @@ describe("the dashboard's frame", () => {
     const html = await render(() => frame());
     for (const page of PAGES)
       expect(html).toContain(`href="${page}?shop=${shop}"`);
+    for (const page of HIDDEN)
+      expect(html).not.toContain(`href="${page}?shop=${shop}"`);
+    expect(html).toContain("Needs a look");
+    expect(html).not.toContain("Conflicts &amp; approvals");
     expect(html).toContain(`href="/app?shop=${shop}"`);
     expect(html).toContain(shop);
     expect(html).toContain(`action="/auth/logout?shop=${shop}"`);

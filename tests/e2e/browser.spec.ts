@@ -257,7 +257,7 @@ test("a real browser signs in to two stores at once, pairs them, and each tab st
     const menu = await tabA
       .locator("nav.sp-nav a")
       .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
-    expect(menu).toHaveLength(13);
+    expect(menu).toHaveLength(12);
     for (const href of [...menu, dashboard(a, "/app/stores")]) {
       expect(new URL(href!, BASE).searchParams.get("shop")).toBe(a);
       await tabA.locator(`nav.sp-nav a[href="${href}"]`).click();
@@ -547,6 +547,98 @@ test("a real browser signs in to two stores at once, pairs them, and each tab st
       inner: window.innerWidth,
     }));
     expect(width.scroll).toBeLessThanOrEqual(width.inner);
+
+    // A paired owner's dashboard and its new pages fit a phone too, with rows on them.
+    const phone = store("browser-phone");
+    const tabPhone = watch(await context.newPage());
+    await tabPhone.setViewportSize({ width: 375, height: 700 });
+    await openFromShopify(tabPhone, phone);
+    const phonePartner = store("browser-phone-partner");
+    const phoneSpace = await database.workspace.create({
+      data: { name: "Synthetic phone workspace" },
+    });
+    await database.shopConnection.update({
+      where: { shopDomain: phone },
+      data: { workspaceId: phoneSpace.id },
+    });
+    await database.shopConnection.create({
+      data: { shopDomain: phonePartner, workspaceId: phoneSpace.id },
+    });
+    const phonePair = await database.storePair.create({
+      data: {
+        workspaceId: phoneSpace.id,
+        sourceShop: phone,
+        targetShop: phonePartner,
+        requestId: `browser-phone-${randomUUID()}`,
+      },
+    });
+    await database.pairAutomation.create({
+      data: {
+        workspaceId: phoneSpace.id,
+        storePairId: phonePair.id,
+        status: "ON",
+        limits: {},
+        holds: {
+          "NEW_PRODUCTS:B": { held: true, count: 60, limit: 50, links: [] },
+        },
+      },
+    });
+    const longTitle =
+      "A product title long enough to need more than one line on a phone";
+    const phoneLink = await database.productMapping.create({
+      data: {
+        workspaceId: phoneSpace.id,
+        sourceShopDomain: phone,
+        sourceProductGid: "gid://shopify/Product/880001",
+        targetShopDomain: phonePartner,
+        linkKey: randomUUID(),
+        state: "FAILED",
+        lastError: "PRODUCT_SET_FAILED: Shopify refused the copy",
+      },
+    });
+    await database.syncConflict.createMany({
+      data: [
+        {
+          workspaceId: phoneSpace.id,
+          code: "SKU_AMBIGUOUS",
+          resourceId: phoneLink.id,
+          details: { side: "A", sku: "SKU-PHONE-0001" },
+        },
+        {
+          workspaceId: phoneSpace.id,
+          code: "AUTO_OVERWRITE",
+          status: "RESOLVED",
+          resourceId: phoneLink.id,
+          field: "descriptionHtml",
+          sourceValue: longTitle,
+          targetValue: `${longTitle}, edited`,
+          details: { winner: "A", landed: true },
+        },
+      ],
+    });
+    for (const page of [
+      "/app",
+      "/app/conflicts",
+      "/app/conflicts?tab=overwritten",
+      "/app/links",
+      "/app/stock",
+      "/app/help",
+    ]) {
+      await tabPhone.goto(
+        `${BASE}${page}${page.includes("?") ? "&" : "?"}shop=${phone}`,
+      );
+      await tabPhone.waitForSelector(".sp-current-person");
+      expect(await tabPhone.locator(".sp-signed-out").count(), page).toBe(0);
+      const fit = await tabPhone.evaluate(() => ({
+        scroll: document.documentElement.scrollWidth,
+        inner: window.innerWidth,
+      }));
+      expect(fit.scroll, page).toBeLessThanOrEqual(fit.inner);
+    }
+    expect(await tabPhone.locator("text=Needs a look").count()).toBeGreaterThan(
+      0,
+    );
+    await tabPhone.close();
 
     // Signing out from the header ends that store and says what else is signed in.
     await fits.locator(".sp-topbar button").click();

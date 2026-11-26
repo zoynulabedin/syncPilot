@@ -2,251 +2,223 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 import { useActionData, useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
 import { requireActor } from "../services/authorization.server";
+import { getWorkspace } from "../services/control-plane.server";
 import {
-  getOperations,
-  getPolicies,
-  resolveConflict,
-} from "../services/control-plane.server";
+  getNeedsALook,
+  getOverwritten,
+  getResolved,
+} from "../services/dashboard.server";
 import {
+  actionFailure,
   pageLoader,
   readActionForm,
-  actionFailure,
-  textField,
 } from "../components/actions.server";
-import { Changes, readChanges } from "../components/previews";
-import { Pagination, QueryFields } from "../components/list-navigation";
+import { runOwnerAction } from "../components/owner-actions.server";
+import { NeedsALookTable, type LookRow } from "../components/needs-a-look";
+import { Pagination } from "../components/list-navigation";
 import {
   EmptyState,
-  Field,
-  Form,
-  Gid,
   Link,
   Notice,
   Page,
   ReadOnly,
   Section,
-  Status,
-  Submit,
   Table,
   Time,
 } from "../components/ui";
 
+/**
+ * Needs a look (WPAS-v2 section 9), at the old Conflicts address: every open row in
+ * plain words with its choices, the Overwritten tab, and what was already answered.
+ */
+const TABS = [
+  { tab: "open", label: "Needs a look" },
+  { tab: "overwritten", label: "Overwritten" },
+  { tab: "resolved", label: "Answered" },
+] as const;
+type Tab = (typeof TABS)[number]["tab"];
+
 export const loader = pageLoader(async ({ request }: LoaderFunctionArgs) => {
   const actor = requireActor(await authenticate.admin(request));
   const params = new URL(request.url).searchParams;
-  const filter = params.get("conflictStatus") ?? params.get("status") ?? "OPEN";
-  params.delete("status");
-  params.set("conflictStatus", filter);
-  params.set("previewStatus", "PENDING");
-  const [operations, { policies }] = await Promise.all([
-    getOperations(actor, params),
-    getPolicies(actor),
-  ]);
-  return {
-    ...operations,
-    policies,
-    filter,
-  };
+  const tab: Tab =
+    TABS.find((item) => item.tab === params.get("tab"))?.tab ?? "open";
+  const { workspaceId } = await getWorkspace(actor);
+  if (!workspaceId) return { paired: false as const, tab };
+  if (tab === "overwritten")
+    return {
+      paired: true as const,
+      tab,
+      overwritten: await getOverwritten(actor, params),
+    };
+  if (tab === "resolved")
+    return {
+      paired: true as const,
+      tab,
+      resolved: await getResolved(actor, params),
+    };
+  return { paired: true as const, tab, open: await getNeedsALook(actor) };
 });
+
 export async function action({ request }: ActionFunctionArgs) {
   const actor = requireActor(await authenticate.admin(request));
   const form = await readActionForm(request);
   try {
-    const resolution = textField(form, "intent");
-    if (resolution !== "KEEP_TARGET" && resolution !== "RETRY")
-      return { error: "Choose a valid conflict decision." };
-    await resolveConflict(actor, { id: textField(form, "id"), resolution });
-    return {
-      success:
-        resolution === "RETRY"
-          ? "Decision recorded. Correct the cause and create a fresh dry-run plan in Sync Rules; no old write approval is replayed."
-          : "Decision recorded. The current destination value is preserved; no Shopify change was made.",
-    };
+    return (
+      (await runOwnerAction(actor, form)) ?? { error: "Choose a valid action." }
+    );
   } catch (error) {
     return actionFailure(error);
   }
 }
 
-export default function Conflicts() {
-  const { conflicts, previews, pages, policies, canManage, filter } =
-    useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
-  const visible = conflicts.filter(
-    (conflict) => !filter || conflict.status === filter,
+function Tabs({ current }: { current: Tab }) {
+  return (
+    <nav className="sp-actions" aria-label="Needs a look views">
+      {TABS.map((item) => (
+        <Link
+          key={item.tab}
+          to={`?tab=${item.tab}`}
+          className={`sp-button ${item.tab === current ? "" : "sp-button-secondary"}`}
+          aria-current={item.tab === current ? "page" : undefined}
+        >
+          {item.label}
+        </Link>
+      ))}
+    </nav>
   );
-  const pending = previews.filter((preview) => preview.status === "PENDING");
+}
+
+export default function NeedsALook() {
+  const data = useLoaderData<typeof loader>();
+  const result = useActionData<typeof action>();
   return (
     <Page
-      title="Conflicts & approvals"
-      subtitle="Inspect the evidence, make an explicit decision, and keep every repair reviewable."
-      action={
-        <Link className="sp-button sp-button-secondary" to="/app/rules">
-          Create a fresh dry run
-        </Link>
-      }
+      title="Needs a look"
+      subtitle="What SyncPilot will not decide alone, in plain words, with the choices for each."
     >
-      <Notice data={actionData} />
-      <ReadOnly canManage={canManage} />
-      <Section
-        title="Conflict center"
-        description="No force-overwrite action is available. A retry requires fresh observations and a new approved plan."
-      >
-        <Form method="get" className="sp-search">
-          <QueryFields
-            exclude={["status", "conflictStatus", "conflictsPage"]}
-          />
-          <Field name="conflictStatus" label="Conflict state">
-            <select
-              id="conflictStatus"
-              name="conflictStatus"
-              defaultValue={filter}
-            >
-              <option value="OPEN">Open</option>
-              <option value="RESOLVED">Resolved</option>
-              <option value="">All states</option>
-            </select>
-          </Field>
-          <button type="submit" className="sp-button sp-button-secondary">
-            Apply filter
-          </button>
-        </Form>
-        {visible.length ? (
-          <Table
-            headings={[
-              "Issue",
-              "Resource / field",
-              "Evidence",
-              "State",
-              "Decision",
-            ]}
-          >
-            {visible.map((conflict) => (
-              <tr key={conflict.id}>
-                <td>
-                  <strong>{conflict.code.replaceAll("_", " ")}</strong>
-                  <div className="sp-muted">
-                    <Time value={conflict.createdAt} />
-                  </div>
-                  {conflict.jobId && (
-                    <Link to={`/app/activity?job=${conflict.jobId}`}>
-                      Inspect job →
-                    </Link>
-                  )}
-                </td>
-                <td>
-                  <Gid value={conflict.resourceId} />
-                  <div className="sp-muted">
-                    {conflict.field || "Multiple fields"}
-                  </div>
-                </td>
-                <td>
-                  <details>
-                    <summary>Observed values & context</summary>
-                    <pre className="sp-code">
-                      {JSON.stringify(
-                        {
-                          source: conflict.sourceValue,
-                          destination: conflict.targetValue,
-                          details: conflict.details,
-                        },
-                        null,
-                        2,
-                      )}
-                    </pre>
-                  </details>
-                </td>
-                <td>
-                  <Status value={conflict.status} />
-                  {conflict.resolution && (
-                    <div className="sp-muted">
-                      {conflict.resolution.replaceAll("_", " ")}
-                    </div>
-                  )}
-                </td>
-                <td>
-                  {conflict.status === "OPEN" ? (
-                    <Form method="post">
-                      <input type="hidden" name="id" value={conflict.id} />
-                      <div className="sp-actions">
-                        <Submit
-                          intent="KEEP_TARGET"
-                          secondary
-                          disabled={!canManage}
-                        >
-                          Keep destination
-                        </Submit>
-                        <Submit intent="RETRY" secondary disabled={!canManage}>
-                          Request fresh preview
-                        </Submit>
-                      </div>
-                      <p className="sp-muted">
-                        After fixing identity or location issues, reimport and
-                        preview again.
-                      </p>
-                    </Form>
-                  ) : (
-                    <Time value={conflict.resolvedAt} />
-                  )}
-                </td>
-              </tr>
-            ))}
-          </Table>
-        ) : (
+      <Notice data={result} />
+      <Tabs current={data.tab} />
+      {!data.paired ? (
+        <Section title="Pair your stores first">
           <EmptyState
-            title={
-              filter === "OPEN"
-                ? "No open conflicts"
-                : "No conflicts in this view"
+            title="Nothing to look at yet"
+            href="/app/stores"
+            label="Connect stores"
+          >
+            Rows appear here once two stores are paired and syncing.
+          </EmptyState>
+        </Section>
+      ) : "open" in data && data.open ? (
+        <>
+          <ReadOnly canManage={data.open.canManage} />
+          <Section
+            title={`${data.open.total} items`}
+            description={
+              data.open.truncated
+                ? "Showing the first 200 of each kind. Answer some to see the rest."
+                : "Each choice changes the product, stock item or store first, and answers the row in the same step."
             }
           >
-            Missing mappings, stale quantities, and rejected Shopify writes are
-            held here with context for review.
-          </EmptyState>
-        )}
-        <Pagination
-          info={pages.conflicts}
-          param="conflictsPage"
-          label="conflicts"
-        />
-      </Section>
-      <Section
-        title="Plans awaiting review"
-        description="Approval happens in Sync Rules alongside policy ownership, activation state, and write gates."
-      >
-        {pending.length ? (
-          pending.map((preview) => {
-            const policy = policies.find(
-              (item) => item.id === preview.policyId,
-            );
-            const changes = readChanges(preview.changes);
-            return (
-              <details className="sp-details" key={preview.id}>
-                <summary>
-                  {changes.length} proposed changes ·{" "}
-                  {policy?.sourceShopDomain || "Source"} →{" "}
-                  {policy?.targetShopDomain || "Destination"}
-                </summary>
-                <p className="sp-muted">
-                  Created <Time value={preview.createdAt} /> · Expires{" "}
-                  <Time value={preview.expiresAt} />
-                </p>
-                <Changes value={preview.changes} />
-                <div className="sp-actions">
-                  <Link className="sp-button" to="/app/rules">
-                    Review policy and approval
-                  </Link>
-                </div>
-              </details>
-            );
-          })
-        ) : (
-          <EmptyState title="No plans awaiting review">
-            Run a dry-run comparison to inspect proposed changes before enabling
-            synchronization.
-          </EmptyState>
-        )}
-        <Pagination info={pages.previews} param="previewsPage" label="plans" />
-      </Section>
+            {data.open.rows.length ? (
+              <NeedsALookTable
+                rows={data.open.rows as LookRow[]}
+                canManage={data.open.canManage}
+              />
+            ) : (
+              <EmptyState title="Nothing needs a look">
+                Stops, held changes, refused writes and products that could not
+                be copied appear here.
+              </EmptyState>
+            )}
+          </Section>
+        </>
+      ) : "overwritten" in data && data.overwritten ? (
+        <Section
+          title="Overwritten values"
+          description="When both stores changed the same field, the newer change won and the other was overwritten. The times are Shopify's last-updated times for the whole product, so the winner is a best effort: re-enter a lost value by hand if it mattered."
+        >
+          {data.overwritten.rows.length ? (
+            <Table
+              headings={[
+                "Product",
+                "Field",
+                data.overwritten.pair.A,
+                data.overwritten.pair.B,
+                "Winner",
+                "Landed",
+                "When",
+              ]}
+            >
+              {data.overwritten.rows.map((row) => (
+                <tr key={row.id}>
+                  <td>
+                    {row.title}
+                    <div className="sp-muted">{row.how}</div>
+                  </td>
+                  <td>{row.field}</td>
+                  <td>
+                    <span className="sp-gid">{row.valueA}</span>
+                    <div className="sp-muted">
+                      <Time value={row.timeA} />
+                    </div>
+                  </td>
+                  <td>
+                    <span className="sp-gid">{row.valueB}</span>
+                    <div className="sp-muted">
+                      <Time value={row.timeB} />
+                    </div>
+                  </td>
+                  <td className="sp-gid">{row.winner ?? "—"}</td>
+                  <td>{row.landed}</td>
+                  <td>
+                    <Time value={row.at} />
+                  </td>
+                </tr>
+              ))}
+            </Table>
+          ) : (
+            <EmptyState title="Nothing was overwritten">
+              Every value one store changed alone crossed without a conflict.
+            </EmptyState>
+          )}
+          <Pagination
+            info={data.overwritten.pages}
+            param="page"
+            label="overwritten values"
+          />
+        </Section>
+      ) : "resolved" in data && data.resolved ? (
+        <Section
+          title="Answered"
+          description="Rows already answered, newest first."
+        >
+          {data.resolved.rows.length ? (
+            <Table headings={["What", "Answer", "By", "Raised", "Answered"]}>
+              {data.resolved.rows.map((row) => (
+                <tr key={row.id}>
+                  <td>{row.words}</td>
+                  <td>{row.resolution || "—"}</td>
+                  <td className="sp-gid">{row.resolvedBy ?? "SyncPilot"}</td>
+                  <td>
+                    <Time value={row.createdAt} />
+                  </td>
+                  <td>
+                    <Time value={row.resolvedAt} />
+                  </td>
+                </tr>
+              ))}
+            </Table>
+          ) : (
+            <EmptyState title="Nothing answered yet" />
+          )}
+          <Pagination
+            info={data.resolved.pages}
+            param="page"
+            label="answered rows"
+          />
+        </Section>
+      ) : null}
     </Page>
   );
 }

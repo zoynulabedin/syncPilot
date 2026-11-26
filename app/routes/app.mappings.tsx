@@ -72,7 +72,7 @@ export async function action({ request }: ActionFunctionArgs) {
     });
     return {
       success:
-        "Mapping verified. Preview a policy to review the changes it would produce.",
+        "Mapping verified. While automatic sync is on, this product now syncs both ways; until then nothing is written.",
     };
   } catch (error) {
     return actionFailure(error);
@@ -237,7 +237,7 @@ function Mappings() {
       ) : (
         <Section
           title="Verify a resource pair"
-          description="Map products first, their variants second, and locations before inventory. A matching SKU is a clue, not proof of identity."
+          description="Map products and locations. Linking a product pairs its variants by their options. A matching SKU is a clue, not proof of identity."
         >
           <Form method="post" key={kind}>
             <input type="hidden" name="kind" value={kind} />
