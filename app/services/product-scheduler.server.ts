@@ -135,8 +135,8 @@ async function schedulePasses(
   limit: number,
 ) {
   return prisma.$transaction(async (tx) => {
-    const due = await tx.$queryRaw<{ productMappingId: string }[]>`
-      SELECT d."productMappingId" FROM "DirtyResource" d
+    const due = await tx.$queryRaw<{ id: string; productMappingId: string }[]>`
+      SELECT d.id, d."productMappingId" FROM "DirtyResource" d
       JOIN "ProductMapping" m ON m.id = d."productMappingId"
       WHERE d."workspaceId" = ${automation.workspaceId} AND d.kind = 'PRODUCT'
         AND d."shopDomain" IN (${pair.sourceShop}, ${pair.targetShop})
@@ -163,8 +163,12 @@ async function schedulePasses(
         payload: triggerPayload(trigger),
         availableAt: now,
       });
+      // Only the rows it queued: the other store's row may still be settling.
+      const queued = due
+        .filter((row) => row.productMappingId === linkId)
+        .map((row) => row.id);
       await tx.$executeRaw`UPDATE "DirtyResource" SET "queuedVersion" = version
-        WHERE "productMappingId" = ${linkId} AND kind = 'PRODUCT'`;
+        WHERE id IN (${Prisma.join(queued)})`;
     }
     return links.length;
   });

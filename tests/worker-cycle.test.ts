@@ -1,8 +1,37 @@
 import type { PrismaClient } from "@prisma/client";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { createWorkerCycle } from "../scripts/lib/worker-cycle";
+import { createWorkerCycle, stockLoopStep } from "../scripts/lib/worker-cycle";
 import { cleanExpiredRateLimits } from "../app/services/rate-limit.server";
+
+describe("the worker's stock loop", () => {
+  it("a product scheduler failure is logged and never pauses the stock lane", async () => {
+    const runStock = vi.fn(async () => ({ sleepMs: 0 }));
+    const runScheduler = vi.fn(async () => {
+      throw new Error("scheduler down");
+    });
+    const onSchedulerFailure = vi.fn();
+    for (let turn = 0; turn < 3; turn++)
+      await expect(
+        stockLoopStep({ runStock, runScheduler, onSchedulerFailure }),
+      ).resolves.toBe(0);
+    expect(runStock).toHaveBeenCalledTimes(3);
+    expect(onSchedulerFailure).toHaveBeenCalledTimes(3);
+    // The stock lane's own failure still reaches the loop's recovery backoff.
+    await expect(
+      stockLoopStep({
+        runStock: async () => {
+          throw new Error("database down");
+        },
+        runScheduler,
+        onSchedulerFailure,
+      }),
+    ).rejects.toThrow("database down");
+    expect(readFileSync("scripts/worker.ts", "utf8")).toContain(
+      "await stockLoopStep({",
+    );
+  });
+});
 
 describe("worker maintenance isolation", () => {
   it("the worker clears lapsed sign-ins on its maintenance cadence", () => {

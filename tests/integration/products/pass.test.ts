@@ -1,9 +1,14 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import prisma from "../../../app/db.server";
-import { resumeProduct } from "../../../app/services/product-actions.server";
+import { databaseNow } from "../../../app/services/database-clock.server";
+import {
+  resumeProduct,
+  syncThisProduct,
+} from "../../../app/services/product-actions.server";
 import { passHooks } from "../../../app/services/product-pass.server";
 import { runProductSchedulerOnce } from "../../../app/services/product-scheduler.server";
-import { delivery, drainIntake } from "../two-way-fixtures";
+import { runWorkerOnce } from "../../../app/services/sync-engine.server";
+import { delivery, drainIntake, syncingPair } from "../two-way-fixtures";
 import { useSimulatedClock } from "../simulated-clock";
 import { DELETE_MUTATIONS, fake } from "./fake-products";
 import {
@@ -276,6 +281,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product passes", () => {
         where: { jobId: job.id, errorCode: "STALE_READ" },
       }),
     ).toBe(3);
+    // The accepted read is logged.
+    expect(
+      await prisma.auditEvent.findMany({
+        where: { resourceId: link.id, action: "STALE_READ_ACCEPTED" },
+      }),
+    ).toMatchObject([{ shopDomain: f.a, details: { side: "A", tries: 3 } }]);
   });
 
   it("stops and requeues when another job moves the base mid-pass", async () => {
@@ -319,6 +330,18 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product passes", () => {
         where: { resourceId: link.id, code: "LOOP_SUSPECTED", status: "OPEN" },
       }),
     ).toBe(1);
+    // An owner of another workspace cannot see it, let alone resume it.
+    const stranger = await syncingPair("ON");
+    await expect(
+      resumeProduct(
+        { shop: stranger.a, userId: "101", role: "OWNER" },
+        { linkId: link.id },
+      ),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(await reload(link.id)).toMatchObject({
+      state: "HELD",
+      holdReason: "LOOP_SUSPECTED",
+    });
     await resumeProduct(owner(f), { linkId: link.id });
     await settle(clock);
     expect((await reload(link.id)).state).toBe("ACTIVE");
@@ -339,7 +362,10 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product passes", () => {
     });
     expect(attempts).toHaveLength(1);
     expect(attempts[0].details).toMatchObject({
-      wouldWrite: { side: "B", fields: { title: "Watched" } },
+      wouldWrite: {
+        reason: "WOULD_WRITE",
+        mutations: [{ side: "B", fields: { title: "Watched" } }],
+      },
     });
     const after = await reload(link.id);
     expect(after.linkSides.map((side) => side.base)).toEqual(
@@ -392,5 +418,206 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("product passes", () => {
       expect(fake.get(f.a, a.id)!.descriptionHtml).toBe("  <p>Soft</p>  ");
     }
     expect(fake.mutations().filter((call) => call.shop === f.a)).toEqual([]);
+  });
+
+  it("a category removal is never sent: it shows as a field that could not be written, and the older category never wins it back", async () => {
+    const f = await productPair();
+    const c = (n: number) => `gid://shopify/TaxonomyCategory/c${n}`;
+    const { a, b, link } = await twins(f, { categoryId: c(1) });
+    await fake.edit(f.b, b.id, { categoryId: c(2) }, false);
+    await fake.edit(f.a, a.id, { categoryId: null });
+    await settle(clock);
+    expect(fake.get(f.a, a.id)!.categoryId).toBeNull();
+    expect(fake.get(f.b, b.id)!.categoryId).toBe(c(2));
+    const rejected = await prisma.syncConflict.findMany({
+      where: { resourceId: link.id, code: "FIELD_REJECTED" },
+    });
+    expect(rejected).toMatchObject([
+      {
+        status: "OPEN",
+        field: "categoryId",
+        targetValue: c(2),
+        details: { side: "B" },
+      },
+    ]);
+    // A later edit in A crosses and moves B's updatedAt; B's echo reads only B, and B's
+    // older category is not written over A's removal.
+    const readsOfA = reads(f.a, a.id);
+    await fake.edit(f.a, a.id, { title: "Renamed in A" });
+    await settle(clock);
+    expect(fake.get(f.b, b.id)!.title).toBe("Renamed in A");
+    expect(reads(f.a, a.id)).toBe(readsOfA + 1);
+    expect(fake.get(f.a, a.id)!.categoryId).toBeNull();
+    expect(fake.get(f.b, b.id)!.categoryId).toBe(c(2));
+    expect(await overwrites(link.id)).toEqual([]);
+    expect(
+      await prisma.syncConflict.count({
+        where: { resourceId: link.id, code: "FIELD_REJECTED" },
+      }),
+    ).toBe(1);
+    // Once a side changes it, the decision is made again and the row resolves.
+    await fake.edit(f.b, b.id, { categoryId: c(3) });
+    await settle(clock);
+    expect(fake.get(f.a, a.id)!.categoryId).toBe(c(3));
+    expect(
+      await prisma.syncConflict.findUniqueOrThrow({
+        where: { id: rejected[0].id },
+      }),
+    ).toMatchObject({ status: "RESOLVED", resolution: "AUTO" });
+  });
+
+  it("a refused value of a field both stores changed is never written back the other way", async () => {
+    const f = await productPair();
+    const { a, b, link } = await twins(f);
+    fake.takenHandles.add("taken-handle");
+    await fake.edit(f.b, b.id, { handle: "older-in-b" }, false);
+    await fake.edit(f.a, a.id, { handle: "taken-handle", vendor: "From A" });
+    await settle(clock);
+    expect(fake.get(f.b, b.id)).toMatchObject({
+      vendor: "From A",
+      handle: "older-in-b",
+    });
+    // The vendor write moved B's updatedAt past A's edit. A pass that reads both
+    // stores leaves the refused field alone until one of its values changes.
+    await syncThisProduct(owner(f), { linkId: link.id });
+    await settle(clock);
+    expect(fake.get(f.a, a.id)!.handle).toBe("taken-handle");
+    expect(fake.get(f.b, b.id)!.handle).toBe("older-in-b");
+    expect(
+      (await overwrites(link.id)).filter(
+        (row) => (row.details as { landed?: unknown }).landed === true,
+      ),
+    ).toEqual([]);
+  });
+
+  it("SEO goes as one object: the sub-field nobody changed keeps the target's own value", async () => {
+    const f = await productPair();
+    const { a, b } = await twins(f, {
+      seoTitle: "Title",
+      seoDescription: "Description",
+    });
+    await fake.edit(f.a, a.id, { seoTitle: "New title" });
+    await settle(clock);
+    expect(fake.get(f.b, b.id)).toMatchObject({
+      seoTitle: "New title",
+      seoDescription: "Description",
+    });
+    expect(
+      fake.mutations("SyncPilotProductFields")[0].variables.product,
+    ).toMatchObject({ seo: { title: "New title", description: "Description" } });
+  });
+
+  it("splits a refused write once: each overwrite logged once, its guard units reserved once, the lease renewed between parts", async () => {
+    const f = await productPair();
+    const { a, b, link } = await twins(f);
+    fake.takenHandles.add("taken-handle");
+    await fake.edit(f.b, b.id, { title: "Older in B" }, false);
+    await fake.edit(f.a, a.id, {
+      title: "Newer in A",
+      handle: "taken-handle",
+      vendor: "New vendor",
+    });
+    // Each write takes 50 s: the four of them outlast a 120 s lease unless it is renewed.
+    fake.before = async (call) => {
+      if (call.operation === "SyncPilotProductFields")
+        await clock.advance(50_000);
+    };
+    await settle(clock);
+    fake.before = undefined;
+    expect(fake.get(f.b, b.id)).toMatchObject({
+      title: "Newer in A",
+      vendor: "New vendor",
+    });
+    expect(fake.get(f.b, b.id)!.handle).not.toBe("taken-handle");
+    expect(fake.mutations("SyncPilotProductFields")).toHaveLength(4);
+    const logged = await overwrites(link.id);
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatchObject({
+      field: "title",
+      details: expect.objectContaining({ winner: "A", landed: true }),
+    });
+    const units = await prisma.guardCounter.groupBy({
+      by: ["kind"],
+      where: { workspaceId: f.workspaceId, side: "A" },
+      _sum: { count: true },
+    });
+    expect(
+      Object.fromEntries(units.map((row) => [row.kind, row._sum.count])),
+    ).toEqual({ CHANGED_FIELDS: 1, AUTO_OVERWRITES: 1 });
+    // One attempt did it all: no lease lapsed between the parts.
+    const [job] = await passes(link.id);
+    expect(await prisma.syncAttempt.count({ where: { jobId: job.id } })).toBe(1);
+  });
+
+  it("a pass whose lease lapsed changes and sends nothing; the pass that takes it over writes once", async () => {
+    const f = await productPair();
+    const { a, b, link } = await twins(f);
+    await fake.edit(f.a, a.id, { title: "After the lapse" });
+    await drainIntake();
+    await clock.advance(6_000);
+    await runProductSchedulerOnce();
+    passHooks.effect = async (point) => {
+      if (point !== "before-intent") return;
+      passHooks.effect = undefined;
+      const now = await databaseNow();
+      await prisma.syncJob.updateMany({
+        where: { linkId: link.id, status: "RUNNING" },
+        data: { leaseUntil: new Date(now.getTime() - 1_000) },
+      });
+    };
+    await runWorkerOnce("lapsing-worker");
+    expect(fake.mutations()).toEqual([]);
+    expect(
+      await prisma.writeIntent.count({ where: { productMappingId: link.id } }),
+    ).toBe(0);
+    await settle(clock);
+    expect(fake.get(f.b, b.id)!.title).toBe("After the lapse");
+    expect(fake.mutations()).toHaveLength(1);
+  });
+
+  it("while watching only, every mutation the pass would send is recorded, in one entry", async () => {
+    const f = await productPair({ status: "OBSERVING" });
+    const { a, b, link } = await twins(f);
+    await fake.edit(f.b, b.id, { vendor: "From B" }, false);
+    await fake.edit(f.a, a.id, { title: "From A", tags: ["red"] });
+    await settle(clock);
+    expect(fake.mutations()).toHaveLength(0);
+    const [job] = await passes(link.id);
+    const attempts = await prisma.syncAttempt.findMany({
+      where: { jobId: job.id, errorCode: "WOULD_WRITE" },
+    });
+    expect(attempts).toHaveLength(1);
+    expect(
+      (attempts[0].details as { wouldWrite: { mutations: unknown[] } })
+        .wouldWrite.mutations,
+    ).toEqual([
+      { side: "A", fields: { vendor: "From B" } },
+      { side: "B", fields: { title: "From A" } },
+      { side: "B", tagsAdd: ["red"] },
+    ]);
+  });
+
+  it("a person's edit to another field during the app's write is still found by the changed sweep", async () => {
+    const f = await productPair();
+    const { a, b } = await twins(f);
+    fake.echo = false;
+    fake.before = async (call) => {
+      if (call.operation !== "SyncPilotProductFields" || call.shop !== f.b)
+        return;
+      fake.before = undefined;
+      // Typed in B between the app's read of B and its write; no delivery arrives.
+      await fake.edit(f.b, b.id, { vendor: "Typed in B" }, false);
+    };
+    await fake.edit(f.a, a.id, { title: "From A" });
+    await settle(clock);
+    expect(fake.get(f.b, b.id)!.title).toBe("From A");
+    expect(fake.get(f.a, a.id)!.vendor).toBe("Acme");
+    // The sweeps run: B's updatedAt is not the one its last read saw.
+    await prisma.pairAutomation.update({
+      where: { id: f.automation!.id },
+      data: { sweepState: {} },
+    });
+    await settle(clock);
+    expect(fake.get(f.a, a.id)!.vendor).toBe("Typed in B");
   });
 });

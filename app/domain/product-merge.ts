@@ -81,6 +81,8 @@ export type Overwrite = {
   tie: boolean;
   clock: "APPROXIMATE";
   times: Record<Side, string | null>;
+  /** The winner was pinned when this decision's write was held, not read from the times. */
+  pinned?: boolean;
 };
 export type FieldDecision =
   | { kind: "none" }
@@ -97,7 +99,9 @@ export type FieldDecision =
 /**
  * The decision for one single-value field (5.4 Decision). Newest wins by
  * Product.updatedAt as read in this pass, a best effort logged as APPROXIMATE; equal
- * times go to the pair's origin side.
+ * times go to the pair's origin side. A winner pinned when an earlier pass left this
+ * decision unwritten stands instead: the app's own writes to the losing store since then
+ * moved its updatedAt, and must never count as that store's change.
  */
 export function decideField(input: {
   field: ProductField;
@@ -105,6 +109,7 @@ export function decideField(input: {
   live: Record<Side, string | null>;
   updatedAt: Record<Side, string | null>;
   originSide: Side;
+  pinned?: Side | null;
 }): FieldDecision {
   const { field, base, live } = input;
   const changedA = !sameValue(field, live.A, base.A);
@@ -115,7 +120,9 @@ export function decideField(input: {
     return { kind: "write", from, to: otherSide(from), value: live[from] };
   }
   if (sameValue(field, live.A, live.B)) return { kind: "same-edit" };
-  const winner = newest(input.updatedAt, input.originSide);
+  const winner = input.pinned
+    ? { side: input.pinned, tie: false }
+    : newest(input.updatedAt, input.originSide);
   return {
     kind: "write",
     from: winner.side,
@@ -126,8 +133,42 @@ export function decideField(input: {
       tie: winner.tie,
       clock: "APPROXIMATE",
       times: input.updatedAt,
+      ...(input.pinned ? { pinned: true } : {}),
     },
   };
+}
+
+/**
+ * The ProductUpdateInput for these fields: only what changed, handle with a redirect.
+ * SEO goes as one object, so both of its sub-fields are always sent, the unchanged one
+ * with the target's own value as read in this pass: SEOInput may replace both.
+ */
+export function productUpdateInput(
+  gid: string,
+  fields: Partial<ProductFields>,
+  current: Pick<ProductFields, "seoTitle" | "seoDescription">,
+) {
+  const input: Record<string, unknown> = { id: gid };
+  for (const [name, value] of Object.entries(fields)) {
+    const field = name as ProductField;
+    if (field === "seoTitle" || field === "seoDescription") continue;
+    if (field === "categoryId") input.category = value;
+    else if (field === "handle") {
+      input.handle = value;
+      input.redirectNewHandle = true;
+    } else input[field] = value;
+  }
+  if (fields.seoTitle !== undefined || fields.seoDescription !== undefined)
+    input.seo = {
+      title:
+        (fields.seoTitle !== undefined ? fields.seoTitle : current.seoTitle) ??
+        "",
+      description:
+        (fields.seoDescription !== undefined
+          ? fields.seoDescription
+          : current.seoDescription) ?? "",
+    };
+  return input;
 }
 
 /** The side whose Shopify updatedAt is later; equal or unreadable times go to the origin. */

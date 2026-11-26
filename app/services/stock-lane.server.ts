@@ -2114,10 +2114,10 @@ async function sweepPass(scope: LaneScope) {
         nightly: state.nightly,
       })
     )
-      await prisma.pairAutomation.update({
-        where: { id: automation.id },
-        data: { sweepState: next as Prisma.InputJsonValue },
-      });
+      // Only the stock lane's keys: the product sweeps keep theirs under `products`.
+      await prisma.$executeRaw`UPDATE "PairAutomation"
+        SET "sweepState" = COALESCE("sweepState", '{}'::jsonb) || ${JSON.stringify(next)}::jsonb
+        WHERE id = ${automation.id}`;
   }
 }
 
@@ -2125,8 +2125,8 @@ async function sweepPass(scope: LaneScope) {
 
 /**
  * The pair's manual window closes once no stock side is dirty, none has a write due or
- * an op open, and no job carrying trigger owner is pending; or at the cap, which then
- * says how many wait.
+ * an op open, no job carrying trigger owner is pending, and the product half has nothing
+ * left (productManualWork); or at the cap, which then says how many wait.
  */
 export async function closeManualWindows(scope: LaneScope = {}) {
   const now = await databaseNow();
@@ -2153,12 +2153,26 @@ export async function closeManualWindows(scope: LaneScope = {}) {
         workspaceId: automation.workspaceId,
         status: { in: ["PENDING", "RETRY", "RUNNING"] },
         payload: { path: ["trigger"], equals: "owner" },
+        // The product half counts its own jobs, with the dirty rows not yet scheduled.
+        operation: { notIn: ["PRODUCT_PASS", "CATALOG_SWEEP"] },
       },
     });
-    const waiting = (row?.waiting ?? 0) + ownerJobs;
+    // Imported here: the product services load the job engine, which loads this module.
+    const { productManualWork } = await import("./product-actions.server");
+    const pair = await prisma.storePair.findUnique({
+      where: { id: automation.storePairId },
+    });
+    const products = pair
+      ? await productManualWork(prisma, {
+          workspaceId: automation.workspaceId,
+          pair,
+          since: started,
+        })
+      : { waiting: 0, changed: 0, failed: 0 };
+    const waiting = (row?.waiting ?? 0) + ownerJobs + products.waiting;
     const capped = automation.manualUntil! <= now;
     if (waiting && !capped) continue;
-    const [changed, failed] = await Promise.all([
+    const [stockChanged, stockFailed] = await Promise.all([
       prisma.stockOp.count({
         where: {
           workspaceId: automation.workspaceId,
@@ -2176,6 +2190,8 @@ export async function closeManualWindows(scope: LaneScope = {}) {
         },
       }),
     ]);
+    const changed = stockChanged + products.changed,
+      failed = stockFailed + products.failed;
     await prisma.pairAutomation.updateMany({
       where: { id: automation.id, manualUntil: automation.manualUntil },
       data: {

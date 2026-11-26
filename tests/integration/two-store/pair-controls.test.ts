@@ -124,7 +124,35 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         w.sell("A", 10);
         await w.run(MINUTE);
         expect(w.writes()).toBe(0);
+        // The products themselves are in sync: each side's last read saw them as they are.
+        const links = await prisma.productMapping.findMany({
+          where: { workspaceId: w.f.workspaceId },
+          include: { linkSides: true },
+        });
+        for (const link of links)
+          for (const side of link.linkSides) {
+            const product = fake
+              .store(side.shopDomain)
+              .products.get(
+                (side.side === "A"
+                  ? link.sourceProductGid
+                  : link.targetProductGid)!,
+              );
+            if (product)
+              await prisma.linkSide.update({
+                where: { id: side.id },
+                data: { lastReadUpdatedAt: product.updatedAt },
+              });
+          }
         await syncNow(ownerOf(w));
+        // The product half: a full sweep of each store, which the window waits for.
+        expect(
+          await prisma.syncJob.count({
+            where: { workspaceId: w.f.workspaceId, operation: "CATALOG_SWEEP" },
+          }),
+        ).toBe(2);
+        for (let i = 0; i < 20; i++)
+          if (!(await runWorkerOnce("pair-controls-jobs")).processed) break;
         await w.run(MINUTE);
         expect([w.available("A"), w.available("B")]).toEqual([90, 90]);
         const automation = await automationOf(w);
@@ -138,6 +166,35 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         ).not.toBeNull();
         expect((await w.ops())[0].origin).toBe("OWNER");
         off();
+      });
+
+      it("the stock sweeps keep the product sweeps' state", async () => {
+        const w = await world(clock);
+        await w.addKey(100);
+        const products = {
+          A: { changedQueuedAt: "2999-01-01T00:00:00.000Z" },
+          B: { fullQueuedAt: "2999-01-01T00:00:00.000Z" },
+        };
+        await prisma.pairAutomation.update({
+          where: { id: w.f.automation!.id },
+          data: {
+            sweepState: {
+              ...((await automationOf(w)).sweepState as object),
+              products,
+            },
+          },
+        });
+        await w.run(2 * MINUTE);
+        const state = (await automationOf(w)).sweepState as Record<
+          string,
+          unknown
+        >;
+        // The stock lane swept and saved its own keys, and left the products' alone.
+        expect(state.rolling).toMatchObject({
+          A: expect.any(String),
+          B: expect.any(String),
+        });
+        expect(state.products).toEqual(products);
       });
 
       it("Sync now while paused by the owner moves stock and leaves automatic paused; refused when paused from watching", async () => {

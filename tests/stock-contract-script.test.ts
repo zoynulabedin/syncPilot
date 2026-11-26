@@ -121,16 +121,52 @@ describe("scripts/devstore-contract.ts", () => {
                 variables.input && (variables.input as { id: string }).id,
             },
           };
+        // T8 and T13 on the test product's fields: a store that keeps what it is sent.
+        if (document.includes("query SyncPilotProductCore"))
+          return { product: structuredClone(fields) };
+        if (document.includes("mutation SyncPilotProductFields")) {
+          const input = variables.product as Record<string, unknown>;
+          if (input.seo) fields.seo = { ...fields.seo, ...(input.seo as object) };
+          fields.updatedAt = new Date(++tick * 1000).toISOString();
+          return {
+            productUpdate: { product: structuredClone(fields), userErrors: [] },
+          };
+        }
+        if (document.includes("mutation SyncPilotTagsAdd"))
+          return {
+            tagsAdd: { node: structuredClone(fields), userErrors: [] },
+          };
         return store.request(s, document, variables, options);
       },
     );
+    let tick = 0;
+    const fields = {
+      id: "gid://shopify/Product/1",
+      tags: [] as string[],
+      updatedAt: new Date(0).toISOString(),
+      seo: { title: null as string | null, description: null as string | null },
+    };
     const { value } = deps({ partnerDevelopment: true });
     const report = await runContract({ shop }, { ...value, request });
+    // Section 14's order, the product cases among the stock ones.
+    expect(report.results.map((r) => r.case)).toEqual([
+      "T1",
+      "T2",
+      "T3",
+      "T4",
+      "T5",
+      "T8",
+      "T11",
+      "T12",
+      "T13",
+      "T16",
+      "T18",
+    ]);
     const byCase = Object.fromEntries(report.results.map((r) => [r.case, r]));
     expect(byCase.T1.status).toBe("PASS");
     for (const name of ["T3", "T11", "T18"])
       expect(byCase[name].status).toBe("SKIPPED");
-    for (const name of ["T2", "T4", "T5", "T12", "T16"])
+    for (const name of ["T2", "T4", "T5", "T8", "T12", "T13", "T16"])
       expect(byCase[name].status).toBe("RECORDED");
     expect(report.productDeleted).toBe(true);
     // Every write it sent was an owner's, never one that needs Automatic.

@@ -308,14 +308,15 @@ export async function resumePair(actor: Actor, input: unknown = {}) {
 }
 
 /**
- * Sync now (section 9), stock only until package 3: the pair's manual window for 6
- * hours at most and a signal on every stock side, under the stops. Works with
- * AUTOMATIC off and while paused by the owner. Refused while OFF or watching, under
- * any other pause, while a re-baseline waits, and with writes off.
+ * Sync now (section 9): the pair's manual window for 6 hours at most, a signal on every
+ * stock side under the stops, and the product half, a full sweep of both stores
+ * carrying trigger owner, in the same transaction. Works with AUTOMATIC off and while
+ * paused by the owner. Refused while OFF or watching, under any other pause, while a
+ * re-baseline waits, and with writes off.
  */
 export async function syncNow(actor: Actor) {
   const opened = await serial(async (tx) => {
-    const { automation, now, workspaceId } = await ownerPair(actor, tx);
+    const { automation, now, workspaceId, pair } = await ownerPair(actor, tx);
     if (!(automation.status === "ON" || pausedByOwner(automation)))
       throw new DomainError(
         "SYNC_NOW_REFUSED",
@@ -337,7 +338,7 @@ export async function syncNow(actor: Actor) {
         "Writes are off on the server.",
         409,
       );
-    await tx.pairAutomation.update({
+    const windowed = await tx.pairAutomation.update({
       where: { id: automation.id },
       data: {
         manualUntil: new Date(now.getTime() + SYNC_NOW_CAP_MS),
@@ -350,6 +351,14 @@ export async function syncNow(actor: Actor) {
         },
       },
     });
+    // The product half (package 3). Imported here: the product services load the job
+    // engine, which loads this module.
+    const { startProductSyncNow } = await import("./product-actions.server");
+    await startProductSyncNow(
+      tx,
+      { automation: windowed, pair, ownerAt: now },
+      now,
+    );
     await audit(
       tx,
       actor,
@@ -363,7 +372,7 @@ export async function syncNow(actor: Actor) {
     return {
       automation,
       // Under a stock stop the stock waits for the stop's choice; without stock writes
-      // it cannot move either. Products join here in package 3.
+      // it cannot move either. The products' sweeps are queued above either way.
       stock: !automation.stockStop && switches.INVENTORY,
       until: new Date(now.getTime() + SYNC_NOW_CAP_MS),
     };

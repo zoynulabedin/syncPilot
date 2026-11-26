@@ -6,6 +6,7 @@ import {
   mergeTags,
   newest,
   productFieldsOf,
+  productUpdateInput,
   sameIgnoringWhitespace,
   sameValue,
   type ProductFields,
@@ -70,6 +71,68 @@ describe("decideField", () => {
       { from: "B", overwrite: { winner: "B", tie: true } },
     );
     expect(newest({ A: null, B: T2 }, "A")).toEqual({ side: "A", tie: true });
+  });
+  it("keeps a winner pinned when an earlier write was held, whatever the times say now", () => {
+    // B's updatedAt moved past A's only because the app wrote B's other fields.
+    expect(
+      decideField({
+        field: "title",
+        base: { A: "Hat", B: "Hat" },
+        live: { A: "Newer in A", B: "Older in B" },
+        updatedAt: { A: T1, B: T2 },
+        originSide: "B",
+        pinned: "A",
+      }),
+    ).toEqual({
+      kind: "write",
+      from: "A",
+      to: "B",
+      value: "Newer in A",
+      overwrite: {
+        winner: "A",
+        tie: false,
+        clock: "APPROXIMATE",
+        times: { A: T1, B: T2 },
+        pinned: true,
+      },
+    });
+    // A pin decides only between two changes: one side's change is written as ever.
+    expect(
+      decideField({
+        field: "title",
+        base: { A: "Hat", B: "Hat" },
+        live: { A: "Hat", B: "Beanie" },
+        updatedAt: { A: T1, B: T2 },
+        originSide: "A",
+        pinned: "A",
+      }),
+    ).toEqual({ kind: "write", from: "B", to: "A", value: "Beanie" });
+  });
+  it("sends both SEO sub-fields, the untouched one with the target's own value", () => {
+    const current = { seoTitle: "Own title", seoDescription: null };
+    expect(
+      productUpdateInput("gid://shopify/Product/1", { seoDescription: "New" }, current),
+    ).toEqual({
+      id: "gid://shopify/Product/1",
+      seo: { title: "Own title", description: "New" },
+    });
+    expect(
+      productUpdateInput(
+        "gid://shopify/Product/1",
+        { title: "T", handle: "h", categoryId: "c", seoTitle: null },
+        current,
+      ),
+    ).toEqual({
+      id: "gid://shopify/Product/1",
+      title: "T",
+      handle: "h",
+      redirectNewHandle: true,
+      category: "c",
+      seo: { title: "", description: "" },
+    });
+    expect(
+      productUpdateInput("gid://shopify/Product/1", { vendor: "V" }, current),
+    ).toEqual({ id: "gid://shopify/Product/1", vendor: "V" });
   });
   it("treats an empty SEO value as null, and nothing else", () => {
     expect(sameValue("seoTitle", "", null)).toBe(true);

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import prisma from "../../../app/db.server";
 import { databaseNow } from "../../../app/services/database-clock.server";
+import { productManualWork } from "../../../app/services/product-actions.server";
 import {
   rearmNow,
   runProductSchedulerOnce,
@@ -154,6 +155,40 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("the scheduler", () => {
     expect(
       await prisma.syncJob.count({ where: { workspaceId: f.workspaceId } }),
     ).toBe(0);
+  });
+
+  it("marks queued only the rows it queued: the other store's row keeps its settle window", async () => {
+    const f = await productPair();
+    const { a, b, link } = await twins(f);
+    await fake.edit(f.a, a.id, { title: "From A" });
+    await drainIntake();
+    await clock.advance(4_000);
+    await fake.edit(f.b, b.id, { vendor: "From B" });
+    await drainIntake();
+    await clock.advance(2_000);
+    // A's row is due, B's still settling.
+    expect((await runProductSchedulerOnce()).passes).toBe(1);
+    const rows = await prisma.dirtyResource.findMany({
+      where: { productMappingId: link.id },
+    });
+    const row = (shop: string) => rows.find((item) => item.shopDomain === shop)!;
+    expect(row(f.a).queuedVersion).toBe(row(f.a).version);
+    expect(row(f.b).queuedVersion).toBeLessThan(row(f.b).version);
+    // So the product half of a manual sync still counts B's row as waiting.
+    expect(
+      await productManualWork(prisma, {
+        workspaceId: f.workspaceId,
+        pair: f.pair,
+        since: await databaseNow(),
+      }),
+    ).toMatchObject({ waiting: 1 });
+    await settle(clock);
+    expect(fake.get(f.b, b.id)!.title).toBe("From A");
+    expect(fake.get(f.a, a.id)!.vendor).toBe("From B");
+    const after = await prisma.dirtyResource.findMany({
+      where: { productMappingId: link.id },
+    });
+    expect(after.every((item) => item.queuedVersion === item.version)).toBe(true);
   });
 
   it("re-arms a dirty row whose pass was cancelled", async () => {
