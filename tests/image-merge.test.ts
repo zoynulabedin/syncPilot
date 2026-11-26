@@ -43,11 +43,17 @@ describe("image merge (WPAS-v2 5.4 Images)", () => {
     expect(stampOf(node("v", [10, 20, 30], { mediaContentType: "VIDEO" }))).toBeNull();
   });
 
-  it("pairs images by stamp, and none whose stamp repeats on either side", () => {
+  it("pairs images by stamp; a repeated stamp pairs min(n, m) in position order, the surplus left new", () => {
     const a = [node("a1", [1, 1, 1]), node("a2", [2, 2, 2]), node("a3", [3, 3, 3]), node("a4", [3, 3, 3])];
     const b = [node("b3", [3, 3, 3]), node("b1", [1, 1, 1]), node("b9", [9, 9, 9]), node("b2", null)];
     const pairs = pairByStamp(a, b).map((pair) => [pair.A.id, pair.B.id]);
-    expect(pairs).toEqual([["a1", "b1"]]);
+    expect(pairs).toEqual([["a1", "b1"], ["a3", "b3"]]);
+    const twice = [node("x1", [5, 5, 5]), node("y", [6, 6, 6]), node("x2", [5, 5, 5])];
+    const again = [node("z2", [5, 5, 5]), node("z1", [5, 5, 5]), node("z3", [5, 5, 5])];
+    expect(pairByStamp(twice, again).map((pair) => [pair.A.id, pair.B.id])).toEqual([
+      ["x1", "z2"],
+      ["x2", "z1"],
+    ]);
   });
 
   it("decides like a field: one side changed wins, both changed goes to the newest and logs", () => {

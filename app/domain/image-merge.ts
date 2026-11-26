@@ -89,8 +89,9 @@ export const mediaErrorCode = (node: MediaNode) =>
   "UNKNOWN";
 
 /**
- * Images pair by content stamp. A stamp shared by more than one image on either side
- * cannot be told apart, so none of those pair: they go to the image step as new.
+ * Images pair by content stamp. A stamp shared by more than one image on a side pairs
+ * min(n, m) of them, in position order: the same picture held twice is two images, and
+ * only the surplus goes to the image step as new, so it is added once, never doubled.
  */
 export function pairByStamp(
   a: readonly MediaNode[],
@@ -114,8 +115,8 @@ export function pairByStamp(
     const key = stampKey(stamp);
     const mine = groupsA.get(key) ?? [];
     const theirs = groupsB.get(key) ?? [];
-    if (mine.length === 1 && theirs.length === 1)
-      pairs.push({ A: node, B: theirs[0] });
+    const index = mine.indexOf(node);
+    if (index < theirs.length) pairs.push({ A: node, B: theirs[index] });
   }
   return pairs;
 }

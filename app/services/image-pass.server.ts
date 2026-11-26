@@ -275,6 +275,8 @@ export async function queueFollowup(
     side: Side;
     gid: string;
     trigger: JobTrigger;
+    /** A replace: the file before it, which can still read as READY for a moment. */
+    was?: { url: string | null; stamp: Stamp | null };
   },
   now: Date,
 ) {
@@ -294,6 +296,7 @@ export async function queueFollowup(
       gid: input.gid,
       startedAt: now.toISOString(),
       tries: 0,
+      ...(input.was ? { was: json(input.was) } : {}),
     },
     availableAt: new Date(now.getTime() + FIRST_POLL_MS),
   });
@@ -342,8 +345,10 @@ export type PassHandle = {
   updatedAt: (side: Side) => string | null;
   base: (side: Side) => Record<string, unknown>;
   stage: (side: Side, key: string, value: unknown) => void;
+  /** `sent` is the image write about to go, for the loop stop's value flips. */
   writeStep: <T>(
     work: (tx: Tx, now: Date) => Promise<T>,
+    sent?: Record<string, unknown>,
   ) => Promise<{ go: false; reason: WriteStop } | { go: true; value: T }>;
   fenced: <T>(work: (tx: Tx, now: Date) => Promise<T>) => Promise<T>;
   /** Reserves the write's guard units; true when a kind it needs is held. */
@@ -454,6 +459,10 @@ export function imageStep(h: PassHandle) {
   let recentAdds: WriteIntent[] = [];
   let addedGids = new Set<string>();
   let staged = new Set<string>();
+  /** The side an add, replace or delete of a row wrote: the fallback's target (5.4). */
+  const targets = new Map<string, Side>();
+  /** A replaced row's file before the replace, on the side replaced. */
+  const replaced = new Map<string, { side: Side; url: string | null; stamp: Stamp | null }>();
   const ownBefore: Record<Side, Date | null> = { A: null, B: null };
   const jobBusy: Record<Side, boolean> = { A: false, B: false };
   let loaded = false;
@@ -498,11 +507,25 @@ export function imageStep(h: PassHandle) {
         .filter((intent) => sentOf(intent).op === "add" && intent.operationId)
         .map((intent) => key(intent.side as Side, intent.operationId!)),
     );
+    // A staged add that never landed is tried again.
     staged = new Set(
       media
-        .filter((intent) => sentOf(intent).via === "staged")
+        .filter((intent) => sentOf(intent).via === "staged" && intent.status !== "NOT_APPLIED")
         .map((intent) => String(sentOf(intent).rowId)),
     );
+    for (const intent of media) {
+      const sent = sentOf(intent);
+      if (!sent.rowId || !["add", "replace", "delete"].includes(sent.op)) continue;
+      targets.set(String(sent.rowId), intent.side as Side);
+      if (sent.op === "replace" && intent.status !== "NOT_APPLIED") {
+        const was = (sent.was ?? {}) as { url?: string | null; stamp?: unknown };
+        replaced.set(String(sent.rowId), {
+          side: intent.side as Side,
+          url: was.url ?? null,
+          stamp: stampFrom(was.stamp),
+        });
+      }
+    }
     // Images a copy made are the app's own: up to the commit of its COPY intent, or now
     // while one is unresolved (5.4, 5.2 step g).
     const copies = await prisma.writeIntent.findMany({
@@ -554,6 +577,21 @@ export function imageStep(h: PassHandle) {
         }>(shop(side), JOB_STATUS_QUERY, { id: job });
         jobBusy[side] = !!body.job && !body.job.done;
       }
+    }
+    // A side with no images still reads its variants when the other side's variants have
+    // images, so a variant image can cross to a product that had none (5.4 Variant image).
+    for (const side of SIDES) {
+      const own = live[side];
+      if (!own || own.variants.length || !variantRows.length) continue;
+      if (!live[otherSide(side)]?.variants.some((variant) => variant.media)) continue;
+      const read = await readVariantMedia(shop(side), h.gids[side]);
+      if (!read)
+        throw new SyncError(
+          "PARTIAL_GRAPHQL_ERROR",
+          "The product's variants could not be read; the pass runs again.",
+          true,
+        );
+      own.variants = read;
     }
   }
 
@@ -685,7 +723,7 @@ export function imageStep(h: PassHandle) {
           },
         });
       return intent;
-    });
+    }, spec.sent);
     if (!one.go) {
       if (one.reason === "LEASE_LOST") return STOPPED;
       if (one.reason === "LOOP") return h.endWith("LOOP_SUSPECTED", {});
@@ -773,6 +811,13 @@ export function imageStep(h: PassHandle) {
       });
       if (spec.overwrite) await markLanded(tx, intent.id, false);
     });
+    // The staged fallback did not run or failed: Needs a look, never sent again on its own.
+    if (spec.sent.via === "staged" && spec.sent.rowId)
+      return fallbackFailed(
+        to,
+        String(spec.sent.rowId),
+        answer.ok === "skip" ? "SOURCE_NOT_READY" : (answer.code ?? "STAGED_UPLOAD_FAILED"),
+      );
     if (answer.ok === "skip") return "ok";
     if (answer.code && TEMPORARY_CODES.has(answer.code)) {
       busy = true;
@@ -844,6 +889,31 @@ export function imageStep(h: PassHandle) {
     });
   }
 
+  /**
+   * The staged-upload fallback cannot run or failed (a source not READY, a failed
+   * download, PUT or staged upload): the row stays FAILED with the code, and MEDIA_FAILED
+   * opens a Needs a look row, so it is never dropped silently nor retried every pass.
+   */
+  async function fallbackFailed(to: Side, rowId: string, code: string): Promise<Outcome> {
+    if (h.observing()) return "ok";
+    await h.fenced(async (tx, at) => {
+      const row = await tx.mediaLink.update({
+        where: { id: rowId },
+        data: { state: "FAILED", lastErrorCode: code },
+      });
+      keep(row);
+      await openConflict(tx, {
+        workspaceId: h.link.workspaceId,
+        jobId: h.job.id,
+        code: "MEDIA_FAILED",
+        linkId: h.link.id,
+        field: rowId,
+        details: { mediaLink: rowId, side: to, gid: gidOf(row, to), code, at: at.toISOString() },
+      });
+    });
+    return "ok";
+  }
+
   /** This pass's copy of a row, after a write saved it. */
   const keep = (saved: MediaLink) => {
     rows = rows.some((row) => row.id === saved.id)
@@ -874,8 +944,11 @@ export function imageStep(h: PassHandle) {
       operationId?: string;
     }[];
     variantBases: { id: string; side: Side; value: string | null }[];
-    /** The app's own images left unpaired, SKIPPED and flagged; with the add's source, if any. */
-    pairing: { side: Side; gids: string[]; source?: string }[];
+    /**
+     * The app's own images left unpaired, SKIPPED and flagged; with the add's source, if
+     * any, and the other side's unpaired images, so none of them is copied back.
+     */
+    pairing: { side: Side; gids: string[]; source?: string; others?: string[] }[];
     followups: { rowId: string; side: Side; gid: string }[];
     jobsDone: Side[];
   };
@@ -1011,17 +1084,23 @@ export function imageStep(h: PassHandle) {
       const data: Prisma.MediaLinkUncheckedUpdateInput = {};
       for (const side of SIDES) {
         const node = nodes[side]!;
-        if (!isReady(node)) continue;
+        if (!isReady(node) || oldFile(row, side, node)) continue;
         if (!stampBase(row, side)) Object.assign(data, stampColumn(side, stampOf(node)));
         if (altBase(row, side) === undefined && row.state === "ADDING")
           Object.assign(data, altColumn(side, node.alt));
       }
-      if (row.state === "ADDING" && isReady(nodes.A) && isReady(nodes.B))
+      if (
+        row.state === "ADDING" &&
+        isReady(nodes.A) &&
+        isReady(nodes.B) &&
+        !SIDES.some((side) => oldFile(row, side, nodes[side]!))
+      )
         data.state = "ACTIVE";
       if (Object.keys(data).length) b.updates.push({ id: row.id, data });
     }
     // Unknown images on each side: listed, paired by stamp, the app's own, or new.
     const unknown: Record<Side, MediaNode[]> = { A: [], B: [] };
+    const processingOn: Record<Side, boolean> = { A: false, B: false };
     for (const side of SIDES)
       for (const node of sides[side].media) {
         if (rowOf(side, node.id) || claimed.has(key(side, node.id))) continue;
@@ -1038,9 +1117,10 @@ export function imageStep(h: PassHandle) {
         }
         if (!isReady(node)) {
           // A person's image still processing: the pass looks again soon, for 30 minutes.
-          const created = node.createdAt ? Date.parse(node.createdAt) : NaN;
-          if (Number.isNaN(created) || created > now.getTime() - MEDIA_POLL_MS)
+          if (processing(node)) {
             wait = true;
+            processingOn[side] = true;
+          }
           claimed.add(key(side, node.id));
           continue;
         }
@@ -1067,22 +1147,54 @@ export function imageStep(h: PassHandle) {
       );
       if (!own.length) continue;
       for (const node of own) claimed.add(key(side, node.id));
-      b.pairing.push({ side, gids: own.map((node) => node.id) });
+      // The other side's unpaired images are listed with them, as an add's source is, so
+      // the source of the app's own image is never copied again (5.4).
+      const other = otherSide(side);
+      const others = unknown[other].filter((node) => !claimed.has(key(other, node.id)));
+      for (const node of others) claimed.add(key(other, node.id));
+      b.pairing.push({ side, gids: own.map((node) => node.id), others: others.map((node) => node.id) });
     }
+    // While the other side has an unknown image still processing, this side's new images
+    // wait: it may be the same picture (a person's, or an earlier add of the app's on a
+    // reused link), which pairs by stamp once READY instead of being added twice.
+    for (const side of SIDES)
+      if (processingOn[otherSide(side)])
+        for (const node of unknown[side])
+          if (!claimed.has(key(side, node.id))) {
+            blocked.add(key(side, node.id));
+            wait = true;
+          }
     for (const side of SIDES)
       if (h.linkSides[side].mediaJobId && !jobBusy[side]) b.jobsDone.push(side);
-    // A variant image with no base yet takes both live values as its base.
+    // A variant image with no base yet takes the live values as its base when they are
+    // equal; values that differ are left to the decision rule, so neither is lost.
     for (const row of variantRows) {
       const values = SIDES.map((side) => {
         const variant = variantOf(row, side);
         return variant ? mediaLinkOf(side, variant.media) : undefined;
       });
-      if (values.some((value) => value === undefined)) continue;
+      if (values.some((value) => value === undefined) || values[0] !== values[1]) continue;
       if (SIDES.some((side) => baseMediaLink(row, side) === undefined))
         SIDES.forEach((side, index) =>
           b.variantBases.push({ id: row.id, side, value: values[index] as string | null }),
         );
     }
+  }
+
+  /** An image not READY that was created under 30 minutes ago: it may still become READY. */
+  function processing(node: MediaNode) {
+    const created = node.createdAt ? Date.parse(node.createdAt) : NaN;
+    return Number.isNaN(created) || created > now.getTime() - MEDIA_POLL_MS;
+  }
+  /** A replaced image that still shows the file from before the replace (5.4). */
+  function oldFile(row: MediaLink, side: Side, node: MediaNode) {
+    const was = replaced.get(row.id);
+    return (
+      row.state === "ADDING" &&
+      was?.side === side &&
+      (node.image?.url ?? null) === was.url &&
+      sameStamp(stampOf(node), was.stamp)
+    );
   }
 
   /** An unknown image the app made: before a copy's commit, or just after an add to this side. */
@@ -1127,8 +1239,8 @@ export function imageStep(h: PassHandle) {
       return;
     }
     await h.fenced(async (tx, at) => {
-      for (const close of b.closes)
-        await tx.writeIntent.updateMany({
+      for (const close of b.closes) {
+        const { count } = await tx.writeIntent.updateMany({
           where: { id: close.id, status: "PENDING" },
           data: {
             status: close.status,
@@ -1136,6 +1248,9 @@ export function imageStep(h: PassHandle) {
             ...(close.operationId ? { operationId: close.operationId } : {}),
           },
         });
+        // An overwrite the intent logged learns whether it landed (5.4 Overwrite log).
+        if (count) await markLanded(tx, close.id, close.status === "APPLIED");
+      }
       for (const item of b.updates) {
         const row = await tx.mediaLink.update({
           where: { id: item.id },
@@ -1168,6 +1283,7 @@ export function imageStep(h: PassHandle) {
         for (const [side, gids] of [
           [flag.side, flag.gids],
           ...(flag.source ? [[otherSide(flag.side), [flag.source]] as const] : []),
+          ...(flag.others?.length ? [[otherSide(flag.side), flag.others] as const] : []),
         ] as const)
           for (const gid of gids) {
             const row = await tx.mediaLink.create({
@@ -1186,7 +1302,7 @@ export function imageStep(h: PassHandle) {
           jobId: h.job.id,
           code: "MEDIA_PAIRING",
           linkId: h.link.id,
-          details: { side: flag.side, gids: flag.gids, source: flag.source ?? null },
+          details: { side: flag.side, gids: flag.gids, source: flag.source ?? null, others: flag.others ?? [] },
         });
       }
     });
@@ -1203,6 +1319,11 @@ export function imageStep(h: PassHandle) {
           : row,
       );
     for (const side of b.jobsDone) h.linkSides[side] = { ...h.linkSides[side], mediaJobId: null };
+    // A staged add that never landed: its fallback is due again in this pass.
+    for (const close of b.closes) {
+      const sent = intents.find((intent) => intent.id === close.id)?.sent as Sent | undefined;
+      if (close.status === "NOT_APPLIED" && sent?.via === "staged") staged.delete(String(sent.rowId));
+    }
     intents = intents.filter((intent) => !b.closes.some((close) => close.id === intent.id));
   }
 
@@ -1252,13 +1373,20 @@ export function imageStep(h: PassHandle) {
     // CDN (5.4): the failed image, which the app added, goes first.
     for (const row of rows) {
       if (row.state !== "FAILED" || !fallbackDue(row)) continue;
-      const to = SIDES.find((side) => gidOf(row, side) && addedGids.has(key(side, gidOf(row, side)!)));
+      // The side the add or replace wrote, as its intent recorded it: a crash after the
+      // failed image's fileDelete leaves no GID there to derive it from.
+      const to =
+        targets.get(row.id) ??
+        SIDES.find((side) => gidOf(row, side) && addedGids.has(key(side, gidOf(row, side)!)));
       if (!to) continue;
       const from = otherSide(to);
       const source = gidOf(row, from) ? live[from]!.byId.get(gidOf(row, from)!) : undefined;
-      if (!source || !isReady(source)) continue;
-      const failed = gidOf(row, to)!;
-      if (live[to]!.byId.has(failed)) {
+      if (!source || !isReady(source)) {
+        await fallbackFailed(to, row.id, "SOURCE_NOT_READY");
+        continue;
+      }
+      const failed = gidOf(row, to);
+      if (failed && live[to]!.byId.has(failed)) {
         const removed = await write(to, {
           sent: { op: "delete", rowId: row.id, gid: failed },
           send: async () => {
@@ -1306,8 +1434,18 @@ export function imageStep(h: PassHandle) {
       ...(rowId ? { rowId } : {}),
       ...(viaStaged ? { via: "staged" } : {}),
     };
+    // A refused add is a rejected value, skipped until the source image changes (5.4).
+    const rejectKey = `add:${node.id}`;
+    const rejectValues = { [from]: { stamp: stampOf(node), alt: node.alt ?? null }, [to]: null } as Record<Side, unknown>;
+    if (!viaStaged && h.stillRejected(rejectKey, rejectValues)) return "ok";
+    // The add puts the image at the end of the other store: so it sits at the end of this
+    // side's order base too, and a position a person chose reads as a change once ACTIVE.
+    const order = baseOrder(from);
+    if (order.length && !h.observing())
+      h.stage(from, "mediaOrder", [...order.filter((gid) => gid !== node.id), node.id]);
     return write(to, {
       sent,
+      ...(viaStaged ? {} : { rejectKey, rejectValues }),
       send: async () => {
         // The source URL is read just before use: an original source is short-lived.
         const [fresh] = await mediaStatus(shop(from), [node.id]);
@@ -1539,6 +1677,34 @@ export function imageStep(h: PassHandle) {
         B: mediaLinkOf("B", variants.B.media),
       };
       if (values.A === undefined || values.B === undefined) continue;
+      // The image a base names, gone from one side and still on the other: its removal is
+      // pending or held, and the variant waits with it, so a held removal never detaches
+      // the other store's variant image (section 11).
+      const images = SIDES.map((side) => rows.find((item) => item.id === baseMediaLink(row, side)));
+      const removing = images.some(
+        (image) =>
+          !!image?.gidA &&
+          !!image.gidB &&
+          LIVE_STATES.has(image.state) &&
+          SIDES.some(
+            (side) =>
+              !lives[side].byId.has(gidOf(image, side)!) &&
+              lives[otherSide(side)].byId.has(gidOf(image, otherSide(side))!),
+          ),
+      );
+      if (removing) {
+        h.leaveWaiting();
+        continue;
+      }
+      // Undo of a held image removal: the image is back on the side that removed it, so
+      // the variant link the removal took is given back too. Both bases go to that side's
+      // live value, and the kept store's link crosses once the image is READY.
+      const undo = choice?.action === "UNDO" && choice.kind === "IMAGE_REMOVALS" ? choice.side : undefined;
+      const back = undo ? images[SIDES.indexOf(undo)] : undefined;
+      if (undo && values[undo] === null && back && LIVE_STATES.has(back.state) && lives[undo].byId.has(gidOf(back, undo) ?? "")) {
+        for (const side of SIDES) b.variantBases.push({ id: row.id, side, value: null });
+        continue;
+      }
       const decision = decide<string | null>({
         base: { A: baseMediaLink(row, "A"), B: baseMediaLink(row, "B") },
         live: values as Record<Side, string | null>,
@@ -1640,8 +1806,10 @@ export function imageStep(h: PassHandle) {
     const values = { A: stampOf(nodes.A), B: stampOf(nodes.B) };
     const rejectKey = `file:${row.id}`;
     if (h.stillRejected(rejectKey, values)) return "ok" as const;
+    // The file before the replace: it can still read as READY before reprocessing starts.
+    const was = { url: nodes[to].image?.url ?? null, stamp: stampOf(nodes[to]) };
     return write(to, {
-      sent: { op: "replace", rowId: row.id, gid, url },
+      sent: { op: "replace", rowId: row.id, gid, url, was },
       reservations: decision.overwrite
         ? [{ kind: "AUTO_OVERWRITES", side: from, units: 1 }]
         : [],
@@ -1665,9 +1833,10 @@ export function imageStep(h: PassHandle) {
           ...stampColumn(to, null),
         };
         keep(await tx.mediaLink.update({ where: { id: row.id }, data: columns }));
+        replaced.set(row.id, { side: to, ...was });
         await queueFollowup(
           tx,
-          { link: h.link, pair: h.pair, rowId: row.id, side: to, gid, trigger: h.trigger },
+          { link: h.link, pair: h.pair, rowId: row.id, side: to, gid, trigger: h.trigger, was },
           at,
         );
       },
@@ -1720,16 +1889,30 @@ export function imageStep(h: PassHandle) {
       return "ok";
     }
     const liveGids = { A: imageOrder(lives.A.media), B: imageOrder(lives.B.media) };
+    // A row the base has not seen yet sits at the base's end, where an add puts a new
+    // image, so the position a person chose for it reads as a change once it is ACTIVE.
+    const baseRows = (side: Side) => {
+      const base = orderedRows(side, baseOrder(side));
+      return [...base, ...orderedRows(side, liveGids[side]).filter((id) => !base.includes(id))];
+    };
+    // An image still being added, or not yet known, on a side keeps that side's old base.
+    const adding = (side: Side) =>
+      lives[side].media.some((node) => {
+        if (!isImage(node)) return false;
+        const row = rowOf(side, node.id);
+        return row ? row.state === "ADDING" : isReady(node) || processing(node);
+      });
     const decision = decideOrder({
       live: { A: orderedRows("A", liveGids.A), B: orderedRows("B", liveGids.B) },
-      base: { A: orderedRows("A", baseOrder("A")), B: orderedRows("B", baseOrder("B")) },
+      base: { A: baseRows("A"), B: baseRows("B") },
       originSide: origin(),
       updatedAt: times,
     });
     if (decision.kind !== "write") {
-      // Nothing to carry: each side's base becomes its live order, new images included.
+      // Nothing to carry: each side's base becomes its live order, once no image there is
+      // still being added or new, so a new image's chosen position is still compared.
       for (const side of SIDES)
-        if (!sameList(baseOrder(side), liveGids[side]) && !h.observing())
+        if (!sameList(baseOrder(side), liveGids[side]) && !h.observing() && !adding(side))
           h.stage(side, "mediaOrder", liveGids[side]);
       return "ok";
     }
@@ -1877,6 +2060,7 @@ type FollowupPayload = {
   gid: string;
   startedAt: string;
   tries: number;
+  was: { url: string | null; stamp: Stamp | null } | null;
 };
 function followupOf(job: SyncJob): FollowupPayload | null {
   const raw = job.payload as Record<string, unknown> | null;
@@ -1890,6 +2074,13 @@ function followupOf(job: SyncJob): FollowupPayload | null {
     gid: raw.gid,
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : "",
     tries: typeof raw.tries === "number" ? raw.tries : 0,
+    was:
+      raw.was && typeof raw.was === "object"
+        ? {
+            url: String((raw.was as Record<string, unknown>).url ?? "") || null,
+            stamp: stampFrom((raw.was as Record<string, unknown>).stamp),
+          }
+        : null,
   };
 }
 
@@ -1966,14 +2157,28 @@ export async function runPassMediaFollowup(
           field: row.id,
           details: { mediaLink: row.id, side: payload.side, gid: payload.gid, code },
         });
-      await dirty(tx, payload.side);
+      // Both sides: the other side's variant image or order may wait on this image.
+      for (const side of SIDES) await dirty(tx, side);
     });
   if (!node) {
-    // Gone: an ADDING row whose image is gone is handled as an ACTIVE one by the pass.
-    await prisma.$transaction((tx) => dirty(tx, payload.side));
+    // Gone: an ADDING row whose image is gone is handled as an ACTIVE one by the pass, and
+    // made one here, so re-arm never polls it again while its removal waits (a hold).
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.mediaLink.updateMany({
+        where: { id: row.id, state: "ADDING" },
+        data: { state: "ACTIVE" },
+      });
+      if (count) for (const side of SIDES) await dirty(tx, side);
+    });
     return;
   }
-  if (isReady(node)) {
+  // A replaced file can still read as the old one, READY, before reprocessing starts: it
+  // is READY only once its URL or stamp differs from the file before the replace (5.4).
+  const old =
+    !!payload.was &&
+    (node.image?.url ?? null) === payload.was.url &&
+    sameStamp(stampOf({ ...node, mediaContentType: "IMAGE" }), payload.was.stamp);
+  if (isReady(node) && !old) {
     await prisma.$transaction(async (tx) => {
       const { count } = await tx.mediaLink.updateMany({
         where: { id: row.id, state: "ADDING" },
@@ -1985,7 +2190,8 @@ export async function runPassMediaFollowup(
             : {}),
         },
       });
-      if (count) await dirty(tx, payload.side);
+      // Both sides: the other side's variant image or order may wait on this image.
+      if (count) for (const side of SIDES) await dirty(tx, side);
     });
     return;
   }
@@ -2176,9 +2382,11 @@ export async function linkImages(
     }
     overwrites.push({ field: "mediaOrder", A: gids.A, B: gids.B });
   }
-  // Each paired variant's image, by the same rule.
+  // Each paired variant's image, by the same rule. An image that did not pair counts as
+  // none for the bases: the side holding it reads as changed once the pass adds it to the
+  // other store, so its variant image crosses there and is never detached here.
   const byGid = (side: Side, gid: string | null) =>
-    gid ? (kept.find((row) => gidOf(row, side) === gid)?.id ?? undefined) : null;
+    gid ? (kept.find((row) => gidOf(row, side) === gid)?.id ?? null) : null;
   const variantRows = await tx.variantMapping.findMany({
     where: { productMappingId: link.id, state: "ACTIVE" },
   });
@@ -2188,7 +2396,6 @@ export async function linkImages(
       A: byGid("A", input.variants.A.find((v) => v.id === sides.A.variantGid)?.media ?? null),
       B: byGid("B", input.variants.B.find((v) => v.id === sides.B.variantGid)?.media ?? null),
     };
-    if (values.A === undefined || values.B === undefined) continue;
     const differ = values.A !== values.B;
     const loserValue = values[loser] as string | null;
     await setVariantBase(tx, row.id, loser, loserValue);
