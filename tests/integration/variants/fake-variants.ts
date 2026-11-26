@@ -546,8 +546,33 @@ export class VariantFake {
         return {
           shop: { myshopifyDomain: shop },
           nodes: (variables.ids as string[]).map((id) =>
-            store.has(id) ? { id, title: store.get(id)!.title } : null,
+            store.has(id)
+              ? { id, title: store.get(id)!.title }
+              : this.findVariant(store, id)
+                ? { id }
+                : null,
           ),
+        };
+      // The variant link's node read, with the narrow fields that query selects.
+      case "SyncPilotResources":
+        return {
+          nodes: (variables.ids as string[]).map((id) => {
+            const found = this.findVariant(store, id);
+            if (!found) return null;
+            const { variant, product } = found;
+            return {
+              id: variant.id,
+              sku: variant.sku,
+              barcodes: { nodes: variant.barcodes.slice(0, 1).map((b) => ({ value: b.value })) },
+              price: variant.price,
+              compareAtPrice: variant.compareAtPrice,
+              taxable: variant.taxable,
+              inventoryPolicy: variant.inventoryPolicy,
+              selectedOptions: variant.options.map((o) => ({ ...o })),
+              product: { id: product.id },
+              inventoryItem: { id: variant.item, tracked: variant.tracked },
+            };
+          }),
         };
       case "SyncPilotProductSweepPage":
         return {
@@ -570,6 +595,14 @@ export class VariantFake {
         };
     }
     throw new Error(`The variant fake does not answer ${operation}`);
+  }
+
+  private findVariant(store: Map<string, FakeProduct>, id: string) {
+    for (const product of store.values()) {
+      const variant = product.variants.find((v) => v.id === id);
+      if (variant) return { variant, product };
+    }
+    return null;
   }
 
   private refusal(operation: string, code: string, message = code) {
