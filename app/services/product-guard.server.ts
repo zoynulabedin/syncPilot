@@ -5,6 +5,7 @@ import {
   holdKey,
   pairWindows,
   readHolds,
+  type GuardCounts,
   type GuardKind,
   type Hold,
   type StopKind,
@@ -69,6 +70,8 @@ export async function reserveGuard(
     pair: StorePair;
     reservations: Reservation[];
     linkId: string;
+    /** Counts besides n that a kind's limit reads: active images for image removals. */
+    counts?: Partial<GuardCounts>;
   },
   now: Date,
 ) {
@@ -94,10 +97,15 @@ export async function reserveGuard(
       continue;
     }
     links ??= await activeLinks(tx, automation.workspaceId, pair);
-    // Prices and variant removals scale with the pair's active variants (package 5).
+    // Prices and variant removals scale with the pair's active variants (package 5);
+    // image removals read the active images the caller counts (package 6).
     if (kind === "PRICES" || kind === "VARIANT_REMOVALS")
       variants ??= await activeVariants(tx, automation.workspaceId, pair);
-    const windows = pairWindows(kind, { links, variants }, automation.limits);
+    const windows = pairWindows(
+      kind,
+      { ...input.counts, links, variants },
+      automation.limits,
+    );
     let over: { count: number; limit: number } | null = null;
     for (const window of windows) {
       const since = bucketStart(new Date(now.getTime() - window.windowMs));

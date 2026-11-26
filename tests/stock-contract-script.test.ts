@@ -207,6 +207,7 @@ describe("scripts/devstore-contract.ts", () => {
       "T5",
       "T7R",
       "T8",
+      "T9",
       "T11",
       "T12",
       "T13",

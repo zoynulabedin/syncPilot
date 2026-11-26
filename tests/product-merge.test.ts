@@ -230,8 +230,8 @@ describe("product pass operations", () => {
       (value): value is string => typeof value === "string",
     );
     // Package 3's eight, package 7's SyncPilotItemLevels and SyncPilotProductDelete,
-    // and package 5's four variant operations.
-    expect(documents).toHaveLength(14);
+    // package 5's four variant operations and package 6's eight image documents.
+    expect(documents).toHaveLength(22);
     for (const document of documents) {
       const parsed = graphqlOperations(document);
       expect(parsed).toHaveLength(1);

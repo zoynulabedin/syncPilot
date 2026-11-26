@@ -23,6 +23,7 @@ import {
   TAGS_REMOVE_MUTATION,
 } from "../domain/product-operations";
 import {
+  LOOP_ROUNDS,
   LOOP_WINDOW_MS,
   PRODUCT_FIELD_NAMES,
   decideField,
@@ -43,6 +44,11 @@ import { SyncError } from "../domain/sync";
 import { writeGates } from "../domain/write-gates";
 import { databaseNow } from "./database-clock.server";
 import { deleteSeen, rearmDeletes } from "./delete-flow.server";
+import {
+  imageStep,
+  runPassMediaFollowup,
+  type PassHandle,
+} from "./image-pass.server";
 import {
   holdSide,
   lockAutomation,
@@ -1701,6 +1707,171 @@ async function finish(state: State) {
   });
 }
 
+// ---- Package 6: what the image step (image-pass.server.ts) uses of this pass ----
+
+/** The loop stop's round count for writes outside stepOne (5.4 Loop stop). */
+async function roundsExceeded(tx: Tx, ctx: Context, now: Date) {
+  const resumed = await tx.syncConflict.findFirst({
+    where: {
+      workspaceId: ctx.link.workspaceId,
+      code: "LOOP_SUSPECTED",
+      resourceId: ctx.link.id,
+      resolvedAt: { not: null },
+    },
+    orderBy: { resolvedAt: "desc" },
+  });
+  const since = new Date(
+    Math.max(now.getTime() - LOOP_WINDOW_MS, resumed?.resolvedAt?.getTime() ?? 0),
+  );
+  const recent = await tx.writeIntent.findMany({
+    where: { productMappingId: ctx.link.id, startedAt: { gte: since } },
+    select: { id: true, jobId: true },
+  });
+  const rounds = new Set([...recent.map((i) => i.jobId ?? i.id), ctx.job.id]);
+  if (rounds.size <= LOOP_ROUNDS) return false;
+  await tx.productMapping.update({
+    where: { id: ctx.link.id },
+    data: { state: "HELD", holdReason: "LOOP_SUSPECTED" },
+  });
+  await tx.syncConflict.create({
+    data: {
+      workspaceId: ctx.link.workspaceId,
+      jobId: ctx.job.id,
+      code: "LOOP_SUSPECTED",
+      resourceId: ctx.link.id,
+      details: { link: ctx.link.id, rounds: rounds.size },
+    },
+  });
+  return true;
+}
+
+/**
+ * The image step's view of this pass: its bases and fence, Every mutation step 1's
+ * checks (lease, writing mode, owner, loop), its guard reservations, its rejected
+ * values and its would-write record, so an image write is fenced, gated and logged
+ * exactly as a field write is.
+ */
+function passHandle(state: State): PassHandle {
+  const { ctx } = state;
+  return {
+    job: ctx.job,
+    trigger: ctx.trigger,
+    link: ctx.link,
+    pair: ctx.pair,
+    gids: ctx.gids,
+    linkSides: { ...ctx.rows },
+    automation: () => ctx.automation,
+    payload: () =>
+      ctx.job.payload &&
+      typeof ctx.job.payload === "object" &&
+      !Array.isArray(ctx.job.payload)
+        ? (ctx.job.payload as Record<string, unknown>)
+        : {},
+    updatedAt: (side) => state.reads[side]?.updatedAt ?? null,
+    base: (side) => currentBase(state, side),
+    stage: (side, key, value) => {
+      state.pending.base[side][key] = value;
+    },
+    writeStep: (work) =>
+      prisma.$transaction(async (tx) => {
+        const now = await databaseNow(tx);
+        const automation = await lockAutomation(tx, ctx.automation.id);
+        ctx.automation = automation;
+        const lease = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "SyncJob"
+          WHERE id = ${ctx.job.id} AND status = 'RUNNING' AND "leaseOwner" = ${ctx.workerId}
+            AND "leaseUntil" > ${now}::timestamp
+          FOR UPDATE`;
+        if (!lease.length) return { go: false, reason: "LEASE_LOST" } as const;
+        const mode = jobMode(automation, writeGates(), {
+          trigger: ctx.trigger,
+          writes: true,
+        });
+        if (!mode.writing) return { go: false, reason: "WOULD_WRITE" } as const;
+        if (!(await ownerActive(tx, automation, ctx.pair)))
+          return { go: false, reason: "OWNER_INACTIVE" } as const;
+        await savePending(tx, state, now);
+        if (await roundsExceeded(tx, ctx, now))
+          return { go: false, reason: "LOOP" } as const;
+        return { go: true, value: await work(tx, now) } as const;
+      }),
+    fenced: (work) =>
+      prisma.$transaction(async (tx) => {
+        const now = await databaseNow(tx);
+        await savePending(tx, state, now);
+        return work(tx, now);
+      }),
+    guard: async (tx, to, extra, now, counts) => {
+      const from = otherSide(to);
+      const changed = holdKey("CHANGED_FIELDS", from);
+      const list: Reservation[] = [];
+      if (!state.reserved.has(changed)) {
+        if (!state.counted.has(changed)) {
+          const [window] = guardWindows("CHANGED_FIELDS", { links: 0 });
+          const counted = await tx.writeIntent.count({
+            where: {
+              productMappingId: ctx.link.id,
+              side: to,
+              kind: { in: ["FIELDS", "MEDIA"] },
+              startedAt: {
+                gte: bucketStart(new Date(now.getTime() - window.windowMs)),
+              },
+            },
+          });
+          if (counted) state.counted.add(changed);
+        }
+        list.push({
+          kind: "CHANGED_FIELDS",
+          side: from,
+          units: state.counted.has(changed) ? 0 : 1,
+        });
+      }
+      list.push(...extra);
+      const refused = await reserveGuard(
+        tx,
+        {
+          automation: ctx.automation,
+          pair: ctx.pair,
+          reservations: list,
+          linkId: ctx.link.id,
+          counts,
+        },
+        now,
+      );
+      for (const key of refused) state.refused.add(key);
+      state.reserved.add(changed);
+      if (refused.size) state.leftWaiting = true;
+      return [changed, ...extra.map((item) => holdKey(item.kind, item.side))].some(
+        (key) => state.refused.has(key),
+      );
+    },
+    wrote: async (tx, side, at) => {
+      if (!at) return;
+      const updatedAt = new Date(at);
+      await tx.linkSide.update({
+        where: { id: ctx.rows[side].id },
+        data: { lastWriteUpdatedAt: updatedAt },
+      });
+      state.lastWrite[side] = updatedAt;
+    },
+    would: (entry, reason) => {
+      state.wouldWrite.push(entry);
+      if (reason) state.wouldReason = reason;
+    },
+    wouldPending: () => state.wouldWrite.length > 0,
+    leaveWaiting: () => {
+      state.leftWaiting = true;
+    },
+    sideStopped: (side) => sideStopped(readHolds(ctx.automation.holds), side),
+    stillRejected: (key, values) => stillRejected(state, key, values),
+    reject: (to, key, values, message) => {
+      state.pending.rejectAdd.push({ to, field: key, values, message });
+    },
+    reschedule: (delayMs, code, patch) => reschedule(ctx, delayMs, code, patch),
+    endWith: (code, details) => endWith(ctx, code, details),
+    observing: () => ctx.automation.status === "OBSERVING",
+  };
+}
+
 async function runPass(
   job: SyncJob,
   renew: () => Promise<void>,
@@ -1752,12 +1923,16 @@ async function runPass(
     if (firstRead !== "ok") return STOPPED;
     await renew();
     for (const intent of intents) resolveIntent(state, intent);
-    // ---- Variants (package 5, variant-pass.server.ts): read with the product ----
+    // ---- Variants (package 5, variant-pass.server.ts) and images (package 6,
+    // image-pass.server.ts), each read with the dirty sides ----
     const variants = variantSession(state);
+    const images = imageStep(passHandle(state));
+    await images.read(first);
     // The echo path: nothing differs from the base, so nothing is read or written more.
     if (
       !first.some((side) => differsFromBase(state, side)) &&
-      !(await variants.differs(first))
+      !(await variants.differs(first)) &&
+      !images.differs(first)
     ) {
       await finish(state);
       return;
@@ -1767,13 +1942,16 @@ async function runPass(
       const result = await readSides(state, [...rest]);
       if (result === "gone") return;
       if (result !== "ok") return STOPPED;
+      await images.read(rest);
       await renew();
     }
     if (!state.reads.A || !state.reads.B) return;
     const planned = plan(state);
-    // ---- Variants (package 5): new variants and variant fields come first (5.4) ----
+    // ---- 5.4 write order: new variants and variant fields (package 5), then new
+    // images (package 6), before the product's own fields ----
     const added = await variants.before();
     if (added !== "ok") return added === STOPPED ? STOPPED : undefined;
+    if ((await images.adds()) === STOPPED) return STOPPED;
     for (const to of SIDES) {
       const work = planned[to];
       const mutations: Mutation[] = [];
@@ -1798,6 +1976,8 @@ async function runPass(
         if (link?.state !== "ACTIVE") return;
       }
     }
+    // ---- Package 6: alt text, removal, image order, variant images (5.4 write order) ----
+    if ((await images.rest()) === STOPPED) return STOPPED;
     // ---- Variants (package 5): removals last, then the structure compare ----
     const removed = await variants.after();
     if (removed !== "ok") return removed === STOPPED ? STOPPED : undefined;
@@ -1821,6 +2001,8 @@ async function runPass(
 }
 
 jobHandlers.PRODUCT_PASS = runPass;
+// Package 6: MEDIA_FOLLOWUP for images a pass added (package 4 adds copies' polls).
+jobHandlers.MEDIA_FOLLOWUP = runPassMediaFollowup;
 
 export { runPass };
 

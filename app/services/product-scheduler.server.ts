@@ -19,6 +19,7 @@ import { writeGates } from "../domain/write-gates";
 import { databaseNow } from "./database-clock.server";
 import { rearmDeletes } from "./delete-flow.server";
 import { finishRuns, rearmCopies } from "./first-copy.server";
+import { rearmMediaFollowups } from "./image-pass.server";
 import { markDirty } from "./intake.server";
 import "./new-product.server";
 import { activeLinks, holdSide } from "./product-guard.server";
@@ -486,6 +487,8 @@ export async function runProductSchedulerOnce(limit = 500) {
     rearmed += await rearmCopies(now);
     // Package 7: waiting and deleting links whose delete job is gone get it back.
     rearmed += await rearmDeletes(now);
+    // Package 6: an image in ADDING with no live MEDIA_FOLLOWUP gets one.
+    rearmed += await rearmMediaFollowups(now);
   }
   return { passes, sweeps, newProducts, rearmed };
 }

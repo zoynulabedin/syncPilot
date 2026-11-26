@@ -313,6 +313,8 @@ const EDIT_KINDS = [
   // Package 5's variant kinds.
   "PRICES",
   "SUSPICIOUS_PRICES",
+  // Package 6: Undo adds the held images back where they were removed.
+  "IMAGE_REMOVALS",
 ] as const;
 type EditKind = (typeof EDIT_KINDS)[number];
 /** Removals are let through, never undone (Restore is Keep it, package 7). */
