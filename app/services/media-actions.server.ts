@@ -173,7 +173,7 @@ async function flaggedRows(tx: Tx, linkId: string, details: Record<string, unkno
  * is accepted as paired, with the stamp read now. For images a pass could not tell
  * apart (the app's own, left unpaired), the flagged images on one side pair with the
  * other side's candidates in their stores' order, one for one; any left over stay
- * SKIPPED. Each image must be READY.
+ * SKIPPED, and any a later pass paired meanwhile are left out. Each image must be READY.
  */
 export async function pairMediaByPosition(actor: Actor, input: unknown) {
   const { conflictId } = conflictInput.parse(input);
@@ -248,15 +248,34 @@ export async function pairMediaByPosition(actor: Actor, input: unknown) {
       .map((gid) => live[s].find((node) => node.id === gid)!);
   const here = inOrder(side, flagged),
     there = inOrder(other, candidates);
-  const count = Math.min(here.length, there.length);
-  if (!count) throw new DomainError("ACTION_INVALID", "No images left to pair here.", 409);
-  if ([...here.slice(0, count), ...there.slice(0, count)].some((node) => !isReady(node)))
-    throw notReady();
+  const onSide = (s: Side, nodes: MediaNode[]): Prisma.MediaLinkWhereInput => {
+    const ids = nodes.map((node) => node.id);
+    return s === "A" ? { gidA: { in: ids } } : { gidB: { in: ids } };
+  };
   return prisma.$transaction(async (tx) => {
     const { now, workspaceId } = await openImageRow(tx, actor, conflictId, ["MEDIA_PAIRING"]);
+    // An image a later pass paired since the row opened has a live row now: it is left
+    // out. Every pass's fenced write locks the link's sides first (A, then B), so none
+    // lands between this read and the rows below.
+    await tx.$queryRaw`SELECT id FROM "LinkSide" WHERE "productMappingId" = ${link.id} ORDER BY side FOR UPDATE`;
+    const taken = await tx.mediaLink.findMany({
+      where: {
+        productMappingId: link.id,
+        state: { not: "SKIPPED" },
+        OR: [onSide(side, here), onSide(other, there)],
+      },
+    });
+    const free = (s: Side, nodes: MediaNode[]) =>
+      nodes.filter((node) => !taken.some((row) => gidOf(row, s) === node.id));
+    const mine = free(side, here),
+      theirs = free(other, there);
+    const count = Math.min(mine.length, theirs.length);
+    if (!count) throw new DomainError("ACTION_INVALID", "No images left to pair here.", 409);
+    if ([...mine.slice(0, count), ...theirs.slice(0, count)].some((node) => !isReady(node)))
+      throw notReady();
     const pairs = Array.from({ length: count }, (_, at) => ({
-      [side]: here[at],
-      [other]: there[at],
+      [side]: mine[at],
+      [other]: theirs[at],
     })) as Record<Side, MediaNode>[];
     const gids = pairs.flatMap((p) => [p.A.id, p.B.id]);
     // The SKIPPED rows that listed these images give way to one row per pair.
