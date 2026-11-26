@@ -56,7 +56,10 @@ import {
   pauseWorkspacePairs,
   revokedPairOf,
 } from "./pair-controls.server";
-import { openLocationKeys, readNewLocation } from "./stock-lane.server";
+import {
+  openLocationKeysInBatches,
+  readNewLocation,
+} from "./stock-lane.server";
 import {
   linkProduct,
   linkVariants,
@@ -1066,7 +1069,7 @@ async function saveLocationMapping(
     [sideOfShop(outside.pair, sourceShop)]: data.sourceGid,
     [sideOfShop(outside.pair, targetShop)]: data.targetGid,
   } as Record<Side, string>);
-  return serial(async (tx) => {
+  const saved = await serial(async (tx) => {
     const context = await requirePairAccess(actor, sourceShop, tx);
     await requirePairAccess(actor, targetShop, tx);
     await requirePaused(tx, context.workspaceId);
@@ -1143,20 +1146,6 @@ async function saveLocationMapping(
           data: columns,
         })
       : await tx.locationMapping.create({ data: columns });
-    const keys =
-      pair.id === outside.pair.id
-        ? await openLocationKeys(
-            tx,
-            {
-              workspaceId: context.workspaceId,
-              pair,
-              locationMappingId: mapping.id,
-              location: locations,
-              levels,
-            },
-            await databaseNow(tx),
-          )
-        : 0;
     await invalidatePlans(tx, actor, context.workspaceId);
     await audit(
       tx,
@@ -1165,10 +1154,31 @@ async function saveLocationMapping(
       "LOCATIONMapping",
       mapping.id,
       context.workspaceId,
-      { ...data, keys },
+      data,
     );
-    return mapping;
+    return { mapping, pair, workspaceId: context.workspaceId, locations };
   });
+  // The keys open after the row commits, in short transactions, while the pair stays
+  // paused, so a large catalog never runs past the transaction's time limit (4.4).
+  if (saved.pair.id === outside.pair.id) {
+    const keys = await openLocationKeysInBatches({
+      workspaceId: saved.workspaceId,
+      pair: saved.pair,
+      locationMappingId: saved.mapping.id,
+      location: saved.locations,
+      levels,
+    });
+    await audit(
+      prisma,
+      actor,
+      "LOCATION_KEYS_OPENED",
+      "LOCATIONMapping",
+      saved.mapping.id,
+      saved.workspaceId,
+      { keys },
+    );
+  }
+  return saved.mapping;
 }
 /**
  * PRODUCT is "Stop syncing this product": the row stays, its variant rows and keys

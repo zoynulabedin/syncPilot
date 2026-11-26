@@ -226,7 +226,8 @@ export async function runContract(
   );
   if (unknown.length)
     throw new ContractRefused(`Unknown cases: ${unknown.join(", ")}.`);
-  const cases = STOCK_CASES.filter((c) => wanted.includes(c));
+  // T1 always runs first, whatever --cases says: no other write case runs without it.
+  const cases = STOCK_CASES.filter((c) => c === "T1" || wanted.includes(c));
 
   const location = options.locationId ?? (await firstLocation(shop, request));
   const startedAt = deps.now();
