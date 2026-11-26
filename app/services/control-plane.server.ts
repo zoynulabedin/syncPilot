@@ -64,6 +64,7 @@ import {
   parentLink,
   readOtherLevels,
   readProductLink,
+  readProductVariants,
   readVariant,
   removeLocationRow,
   removeVariantRow,
@@ -1034,7 +1035,16 @@ async function readVariantLink(
       `That variant no longer exists in ${!a ? pair.sourceShop : pair.targetShop}.`,
       409,
     );
-  const variants = { A: a, B: b };
+  // Every synced field, barcodes, shipping and weight included, from the product's own
+  // variant read, so each takes the owner's winner (5.1); the node read only finds it.
+  const [listA, listB] = await Promise.all([
+    readProductVariants(pair.sourceShop, a.product.id),
+    readProductVariants(pair.targetShop, b.product.id),
+  ]);
+  const variants = {
+    A: { ...a, ...listA?.find((variant) => variant.id === a.id) },
+    B: { ...b, ...listB?.find((variant) => variant.id === b.id) },
+  };
   const locations = await mappedLocations(prisma, workspaceId, pair);
   const levels = await readOtherLevels(
     pair,

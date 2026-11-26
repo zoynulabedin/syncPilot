@@ -75,7 +75,7 @@ import {
 } from "./product-guard.server";
 import { mappedLocations, readProductVariants } from "./product-links.server";
 import { passInternals } from "./product-pass.server";
-import type { LiveProduct } from "./product-reads.server";
+import { productGone, type LiveProduct } from "./product-reads.server";
 import { shopifyRequest } from "./shopify-client.server";
 import {
   liveKeysOf,
@@ -267,9 +267,21 @@ type Work =
 type IntentSent = {
   kind: Work["kind"];
   update?: { rowId: string; variantId: string; fields: Partial<VariantFields> }[];
-  create?: { from: Side; options: string; fields: VariantFields }[];
+  create?: {
+    from: Side;
+    options: string;
+    fields: VariantFields;
+    /** The variant copied, so a create that landed unseen is booked as step 3 books it. */
+    variantId?: string;
+    itemId?: string | null;
+  }[];
   delete?: { rowId: string; variantId: string }[];
-  rewrite?: { use: Side };
+  /** What step 3 books when the rewrite lands, kept for a response that never came. */
+  rewrite?: {
+    use: Side;
+    matched?: { rowId: string; variantId: string }[];
+    added?: LiveVariant[];
+  };
 };
 type IntentPrevious = {
   update?: Record<
@@ -398,12 +410,18 @@ export class VariantSession {
     const choice = this.structureChoice();
     this.holdOpen = !!(await this.openHold());
     if (choice && this.holdOpen) {
+      // Steps 1 and 2 first: a variant both stores have keeps its id in the rewrite.
+      if (!this.observing) {
+        const early = decideVariants(this.rows!, { A: this.live.A!, B: this.live.B! });
+        for (const rebind of early.rebinds) await this.rebind(rebind);
+        for (const pair of early.pairs) await this.pair(pair);
+      }
       const result = await this.rewrite(choice);
       if (result !== "ok") return result;
       this.done = true;
       return "ok";
     }
-    if (this.ctx.payload.choice?.action === "UNDO") this.undo();
+    if (this.ctx.payload.choice?.action === "UNDO") await this.undo();
     const plan = decideVariants(this.rows!, {
       A: this.live.A!,
       B: this.live.B!,
@@ -418,6 +436,7 @@ export class VariantSession {
       return "ok";
     }
     for (const rebind of plan.rebinds) await this.rebind(rebind);
+    for (const entry of plan.restored) await this.restore(entry);
     for (const pair of plan.pairs) await this.pair(pair);
     const creates = plan.creates;
     if (creates.length) {
@@ -440,7 +459,9 @@ export class VariantSession {
     if (plan.missing.length) {
       if (this.holdOpen) this.wait();
       else {
-        const result = await this.remove(plan.missing);
+        const missing = await this.confirmMissing(plan.missing);
+        if (missing === STOPPED) return STOPPED;
+        const result = await this.remove(missing);
         if (result !== "ok") return result;
       }
     }
@@ -606,6 +627,28 @@ export class VariantSession {
     this.paired.set(row.id, { A: row.gid.A, B: row.gid.B });
   }
 
+  /** A DELETE_HELD row whose own two variants are live again returns to ACTIVE, keys kept. */
+  private async restore(entry: VariantPlan["restored"][number]) {
+    const row = this.rows!.find((item) => item.id === entry.rowId)!;
+    await this.fenced(async (tx) => {
+      await tx.variantMapping.update({ where: { id: row.id }, data: { state: "ACTIVE" } });
+      await tx.auditEvent.create({
+        data: {
+          actor: "system:pass",
+          shopDomain: this.ctx.pair.sourceShop,
+          workspaceId: this.ctx.link.workspaceId,
+          action: "VARIANT_RESTORED",
+          resourceType: "VariantMapping",
+          resourceId: row.id,
+          details: { removedSide: (row.lastCopy?.removedSide as string) ?? null },
+        },
+      });
+    });
+    row.state = "ACTIVE";
+    this.present.push(entry);
+    this.paired.set(row.id, { A: row.gid.A, B: row.gid.B });
+  }
+
   /** A new row in pair orientation, reusing a dead row that would block its unique indexes. */
   private async newRow(
     tx: Tx,
@@ -680,6 +723,7 @@ export class VariantSession {
    * existing variants with no winner.
    */
   private async pair(pair: Record<Side, LiveVariant>) {
+    const versions = { ...this.state.versions };
     try {
       const row = await this.fenced(async (tx, now) => {
         const created = await this.newRow(
@@ -707,6 +751,9 @@ export class VariantSession {
       this.paired.set(row.id, { A: pair.A.id, B: pair.B.id });
     } catch (error) {
       if (error instanceof DomainError) {
+        // The transaction rolled back, so the fence's raised versions go back with it,
+        // and the compare's own transaction raises the hold.
+        Object.assign(this.state.versions, versions);
         this.blocked.push("VARIANT_LINKED_ELSEWHERE");
         return;
       }
@@ -753,17 +800,30 @@ export class VariantSession {
         entry.targetHash === hash(live[to].fields[field])
       )
         stands = true;
-      else delete this.state.rejected[to][key];
+      else {
+        delete this.state.rejected[to][key];
+        this.rejectedClear.push({ side: to, key });
+      }
     }
     return stands;
   }
+  /** Rejections that stopped standing: their FIELD_REJECTED closes with the next save. */
+  private rejectedClear: { side: Side; key: string }[] = [];
+  /** Values no input can send, recorded as rejected with the next save (5.4 Rejected values). */
+  private neverSent: {
+    to: Side;
+    key: string;
+    live: Record<Side, LiveVariant>;
+    field: VariantField;
+    message: string;
+  }[] = [];
 
   /**
    * Undo (section 11): for what a hold left unwritten from the held store, still
    * standing, both bases take the held store's value, so the other store wins and
    * writes it back. The pin goes with the bases.
    */
-  private undo() {
+  private async undo() {
     const choice = this.ctx.payload.choice!;
     const fields = KIND_FIELDS[choice.kind];
     if (!fields) return;
@@ -792,6 +852,15 @@ export class VariantSession {
         this.undone.add(row.id);
       }
     }
+    // The bases and the pin's removal go in one fenced transaction, as the product
+    // pass's savePending does, so a write that waits cannot leave the Undo reversed.
+    // OBSERVING moves no base (section 9).
+    if (this.undone.size && !this.observing)
+      await this.fenced(async (tx) => {
+        for (const row of this.rows!)
+          if (this.undone.has(row.id)) await this.saveBases(tx, row);
+        await this.saveRejected(tx);
+      });
   }
   private undone = new Set<string>();
 
@@ -800,6 +869,7 @@ export class VariantSession {
     const origin: Side = this.ctx.automation.originSide === "B" ? "B" : "A";
     const work = new Map<Side, FieldItem[]>();
     this.sameEdits = [];
+    this.neverSent = [];
     for (const { rowId, live } of this.present) {
       const row = this.rows!.find((item) => item.id === rowId)!;
       for (const field of comparedFields(live)) {
@@ -816,8 +886,18 @@ export class VariantSession {
         }
         if (decision.kind !== "write") continue;
         if (this.stillRejected(rowId, field, live)) continue;
-        // Removing a weight is not something Shopify's WeightInput can send.
-        if (field === "weight" && decision.value === null) continue;
+        // Removing a weight is not something Shopify's WeightInput can send: it is
+        // recorded as a value never sent, so the echo path holds until either side moves.
+        if (field === "weight" && decision.value === null) {
+          this.neverSent.push({
+            to: decision.to,
+            key: `variant:${rowId}:${field}`,
+            live,
+            field,
+            message: "A weight cannot be removed through Shopify's variant input.",
+          });
+          continue;
+        }
         const list = work.get(decision.to) ?? [];
         let item = list.find((entry) => entry.rowId === rowId);
         if (!item) {
@@ -961,10 +1041,46 @@ export class VariantSession {
     };
   }
   private async saveRejected(tx: Tx) {
+    const now =
+      this.neverSent.length || this.rejectedClear.length ? await databaseNow(tx) : null;
+    for (const { to, key, live, field, message } of this.neverSent.splice(0)) {
+      this.state.rejected[to][key] = {
+        sourceHash: hash(live[otherSide(to)].fields[field]),
+        targetHash: hash(live[to].fields[field]),
+        message,
+        at: now!.toISOString(),
+      };
+      await tx.syncConflict.create({
+        data: {
+          workspaceId: this.ctx.link.workspaceId,
+          jobId: this.ctx.job.id,
+          code: "FIELD_REJECTED",
+          resourceId: this.ctx.link.id,
+          field: key,
+          sourceValue: json(live.A.fields[field]),
+          targetValue: json(live.B.fields[field]),
+          details: json({ side: to, link: this.ctx.link.id, variant: key.split(":")[1], field, message }) as Prisma.InputJsonObject,
+        },
+      });
+    }
     for (const side of SIDES)
       await tx.linkSide.update({
         where: { id: this.ctx.rows[side].id },
         data: { rejected: json(this.state.rejected[side]) },
+      });
+    // A rejection that no longer stands closes with the save that drops it, as the
+    // product pass's rejectedClear does.
+    for (const { side, key } of this.rejectedClear.splice(0))
+      await tx.syncConflict.updateMany({
+        where: {
+          workspaceId: this.ctx.link.workspaceId,
+          code: "FIELD_REJECTED",
+          status: "OPEN",
+          resourceId: this.ctx.link.id,
+          field: key,
+          details: { path: ["side"], equals: side },
+        },
+        data: { status: "RESOLVED", resolvedAt: now!, resolution: "AUTO" },
       });
   }
 
@@ -1001,6 +1117,29 @@ export class VariantSession {
   }
 
   // ---- Step 4: removals ----
+
+  /**
+   * A variant missing from the product's read is gone only when `nodes` in its own store
+   * says so (5.4 Rejected values): a read can lag the app's own create. One that still
+   * exists is never removed: the pass reads again in 5 s, three times, then leaves it.
+   */
+  private async confirmMissing(missing: VariantPlan["missing"]) {
+    const confirmed: VariantPlan["missing"] = [];
+    for (const item of missing) {
+      const row = this.rows!.find((r) => r.id === item.rowId)!;
+      if (await productGone(shopOfSide(this.ctx.pair, item.side), row.gid[item.side]))
+        confirmed.push(item);
+    }
+    if (confirmed.length === missing.length) return confirmed;
+    const raw = objectOf(this.ctx.job.payload as Prisma.JsonValue);
+    const tries = typeof raw?.variantLagTries === "number" ? raw.variantLagTries : 0;
+    if (tries < 3)
+      return passInternals.reschedule(this.ctx as never, 5000, "VARIANT_READ_LAG", {
+        variantLagTries: tries + 1,
+      });
+    this.state.leftWaiting = true;
+    return confirmed;
+  }
 
   private async remove(missing: VariantPlan["missing"]): Promise<Outcome> {
     const switches = writeGates();
@@ -1130,22 +1269,42 @@ export class VariantSession {
         variantMappingId: { in: candidates.map(({ row }) => row.id) },
         state: { not: "RETIRED" },
       },
-      select: { variantMappingId: true, locationMappingId: true },
+      select: {
+        id: true,
+        variantMappingId: true,
+        locationMappingId: true,
+        state: true,
+        seedSide: true,
+        seedKnownOther: true,
+      },
     });
     const has = new Set(
       keys.map((key) => `${key.variantMappingId}|${key.locationMappingId}`),
     );
     for (const { row } of candidates) {
       const missing = locations.filter((l) => !has.has(`${row.id}|${l.id}`));
-      if (!missing.length) continue;
       // The app's own write tracked one side: the other was tracked first, and Y's live
-      // number is read now for seedKnownOther. Otherwise people tracked both.
+      // number is read now for seedKnownOther. Otherwise people tracked both. Keys that
+      // write's own transaction opened (stepThree, resolveIntents) take Y's number here.
       const writtenTo = this.trackedBy.get(row.id);
+      const opened = writtenTo
+        ? keys.filter(
+            (key) =>
+              key.variantMappingId === row.id &&
+              key.state === "SEEDING" &&
+              key.seedSide === otherSide(writtenTo) &&
+              key.seedKnownOther === null,
+          )
+        : [];
+      if (!missing.length && !opened.length) continue;
       const known = new Map<string, number | null>();
       let seedSide: Side | null = null;
       if (writtenTo) {
         seedSide = otherSide(writtenTo);
-        for (const location of missing) {
+        const levels = locations.filter(
+          (l) => missing.includes(l) || opened.some((key) => key.locationMappingId === l.id),
+        );
+        for (const location of levels) {
           try {
             const reads = await readStockLevels(
               shopOfSide(this.ctx.pair, writtenTo),
@@ -1159,9 +1318,19 @@ export class VariantSession {
           }
         }
       }
-      await this.fenced((tx, now) =>
-        this.openKeys(tx, row.id, row.item, { side: seedSide, knownOther: known }, now),
-      );
+      if (missing.length)
+        await this.fenced((tx, now) =>
+          this.openKeys(tx, row.id, row.item, { side: seedSide, knownOther: known }, now),
+        );
+      // Only while the seed has not run: it then reads Y with no number given.
+      for (const key of opened) {
+        const value = known.get(key.locationMappingId);
+        if (typeof value === "number")
+          await prisma.stockKey.updateMany({
+            where: { id: key.id, state: "SEEDING", seedKnownOther: null },
+            data: { seedKnownOther: value },
+          });
+      }
     }
   }
 
@@ -1181,6 +1350,9 @@ export class VariantSession {
     const reasons = [...result.reasons, ...this.blocked];
     await this.fenced(async (tx, now) => {
       const open = await this.openHold(tx);
+      // Adds and removals that waited for the hold re-test their own reason first:
+      // closing a hold they would raise again only flaps it and resends a refusal.
+      if (!reasons.length && open && this.holdOpen) reasons.push(...this.stillBlocked(open));
       if (reasons.length && !open)
         await tx.syncConflict.create({
           data: {
@@ -1232,7 +1404,84 @@ export class VariantSession {
           data: { base: json(this.state.base[side]) },
         });
       }
+      // What no write moves joins the bases, so the echo path holds: option values once
+      // the structures agree, and barcodes that one side's overflow leaves unsynced.
+      for (const { rowId, live } of this.present) {
+        const row = this.rows!.find((item) => item.id === rowId);
+        if (!row || row.state !== "ACTIVE") continue;
+        let moved = false;
+        for (const side of SIDES) {
+          const base = row.base[side];
+          if (!base) continue;
+          if (!result.reasons.length && optionKey(base.options ?? []) !== optionKey(live[side].options)) {
+            base.options = live[side].options;
+            moved = true;
+          }
+          if (
+            !comparedFields(live).includes("barcodes") &&
+            !sameVariantValue("barcodes", base.barcodes, live[side].fields.barcodes)
+          ) {
+            base.barcodes = live[side].fields.barcodes;
+            moved = true;
+          }
+        }
+        if (moved) await this.saveBases(tx, row);
+      }
+      if (this.neverSent.length || this.rejectedClear.length) await this.saveRejected(tx);
     });
+  }
+
+  /**
+   * The reasons work that waited for an open hold would still stop for (5.4 Structure):
+   * a create whose option names differ or whose values the other store has; removals
+   * of a store's last variants; and a refusal from Shopify while neither store's
+   * structure has changed since the hold opened.
+   */
+  private stillBlocked(open: { details: Prisma.JsonValue }) {
+    const reasons = new Set<string>();
+    const plan = this.plan!;
+    for (const { from, variant } of plan.creates) {
+      const to = otherSide(from);
+      const taken = new Set(this.live[to]!.map((v) => optionKey(v.options)));
+      if (
+        optionNames(variant.options) !==
+          productOptionNames(this.state.reads[to]?.options ?? []) ||
+        taken.has(optionKey(variant.options))
+      )
+        reasons.add("CREATE_STRUCTURE");
+    }
+    const switches = writeGates();
+    for (const removedIn of SIDES) {
+      const items = plan.missing.filter((item) => item.side === removedIn);
+      const approval =
+        removedIn === "A" ? this.ctx.automation.deleteAtoB : this.ctx.automation.deleteBtoA;
+      if (
+        items.length &&
+        switches.DELETE &&
+        approval &&
+        items.length >= this.live[otherSide(removedIn)]!.length
+      )
+        reasons.add("LAST_VARIANT");
+    }
+    const details = objectOf(open.details);
+    const held = Array.isArray(details?.reasons) ? (details.reasons as string[]) : [];
+    const refusal = held.find((reason) => STRUCTURE_CODES.has(reason) || reason === "REFUSED");
+    const shape = (summary: unknown) => {
+      const s = summary as {
+        options?: { name: string; values: string[] }[];
+        variants?: { name: string; value: string }[][];
+      };
+      return JSON.stringify([
+        (s?.options ?? []).map((o) => [o.name, o.values]),
+        (s?.variants ?? []).map((v) => v.map((o) => [o.name, o.value])),
+      ]);
+    };
+    if (
+      refusal &&
+      SIDES.every((side) => shape(details?.[side]) === shape(this.summary(side)))
+    )
+      reasons.add(refusal);
+    return [...reasons];
   }
 
   private summary(side: Side) {
@@ -1259,6 +1508,16 @@ export class VariantSession {
   private async resolveIntents() {
     if (!this.intents.length) return;
     const closes: { id: string; status: string }[] = [];
+    // What step 3 would have booked, had the response come back.
+    const tracking: Row[] = [];
+    const creates: {
+      source: Side;
+      to: Side;
+      origin: { id: string; itemId: string | null };
+      copy: LiveVariant;
+      sent: NonNullable<IntentSent["create"]>[number];
+    }[] = [];
+    const rewrites: { to: Side; rewrite: NonNullable<IntentSent["rewrite"]> }[] = [];
     for (const intent of this.intents) {
       const side = intent.side as Side;
       const sent = (intent.sent ?? {}) as IntentSent;
@@ -1283,6 +1542,12 @@ export class VariantSession {
                 ...(row.base[other] ?? {}),
                 [field]: before?.other?.[field] !== undefined ? before.other[field] : value,
               };
+              // The app's own write tracked this side: the other was tracked first (4.4).
+              if (field === "tracked" && value === true) {
+                this.trackedBy.set(row.id, side);
+                if (this.live[other]!.find((v) => v.id === row.gid[other])?.fields.tracked)
+                  tracking.push(row);
+              }
             } else if (
               before &&
               sameVariantValue(field, variant.fields[field], before.own[field] ?? null)
@@ -1293,13 +1558,30 @@ export class VariantSession {
           }
         }
       else if (sent.kind === "create")
-        landed = (sent.create ?? []).some((item) =>
-          live.some((v) => optionKey(v.options) === item.options),
-        );
+        for (const item of sent.create ?? []) {
+          const copy = live.find(
+            (v) =>
+              optionKey(v.options) === item.options &&
+              !this.rows!.some((r) => r.gid[side] === v.id),
+          );
+          if (!copy) continue;
+          landed = true;
+          if (item.variantId)
+            creates.push({
+              source: item.from,
+              to: side,
+              origin: { id: item.variantId, itemId: item.itemId ?? null },
+              copy,
+              sent: item,
+            });
+        }
       else if (sent.kind === "delete")
-        landed = (sent.delete ?? []).some(
-          (item) => !live.some((v) => v.id === item.variantId),
-        );
+        for (const item of sent.delete ?? []) {
+          const gone = !live.some((v) => v.id === item.variantId);
+          if (gone) landed = true;
+          // The removal's overwrite row, when the survivor was edited.
+          this.marks.push({ intentId: intent.id, field: "variant", variant: item.rowId, landed: gone });
+        }
       else if (sent.kind === "rewrite") {
         const paired = this.rows!
           .filter((row) => row.state === "ACTIVE")
@@ -1311,11 +1593,67 @@ export class VariantSession {
           },
           paired,
         ).same;
+        if (landed && sent.rewrite) rewrites.push({ to: side, rewrite: sent.rewrite });
       }
       closes.push({ id: intent.id, status: landed ? "APPLIED" : "NOT_APPLIED" });
     }
+    const made: Row[] = [];
     await this.fenced(async (tx, now) => {
       for (const row of this.rows!) await this.saveBases(tx, row);
+      for (const row of tracking)
+        await this.openKeys(tx, row.id, row.item, { side: otherSide(this.trackedBy.get(row.id)!) }, now);
+      // A create that landed: its row and keys as step 3 opens them, the copy's base its
+      // live value where that equals what was sent, so a later edit in either store shows.
+      const locations = creates.length
+        ? await mappedLocations(tx, this.ctx.link.workspaceId, this.ctx.pair)
+        : [];
+      for (const { source, to, origin, copy, sent } of creates) {
+        const options = (JSON.parse(sent.options) as [string, string][]).map(
+          ([name, value]) => ({ name, value }),
+        );
+        const copied = Object.fromEntries(
+          VARIANT_FIELD_NAMES.map((field) => [
+            field,
+            sameVariantValue(field, copy.fields[field], sent.fields[field])
+              ? copy.fields[field]
+              : sent.fields[field],
+          ]),
+        );
+        const sides = {
+          [source]: origin,
+          [to]: { id: copy.id, itemId: copy.itemId },
+        } as Record<Side, { id: string; itemId: string | null }>;
+        const base = {
+          [source]: { ...sent.fields, options },
+          [to]: { ...copied, options: copy.options },
+        } as Record<Side, VariantBase>;
+        const record = await this.newRow(tx, sides, base, now);
+        if (sent.fields.tracked && copy.itemId)
+          await this.openKeys(
+            tx,
+            record.id,
+            { A: sides.A.itemId, B: sides.B.itemId },
+            { side: source, knownOther: new Map(locations.map((l) => [l.id, 0])) },
+            now,
+          );
+        made.push(rowOf(record, this.ctx.pair));
+      }
+      // A rewrite that landed is booked from what was sent, and never sent again.
+      for (const { to, rewrite } of rewrites)
+        await this.rewriteApplied(
+          tx,
+          to,
+          {
+            kind: "rewrite",
+            use: rewrite.use,
+            input: {},
+            dropped: [],
+            matched: rewrite.matched ?? [],
+            added: rewrite.added ?? [],
+          },
+          this.live[to]!,
+          now,
+        );
       for (const close of closes)
         await tx.writeIntent.updateMany({
           where: { id: close.id, status: "PENDING" },
@@ -1323,6 +1661,12 @@ export class VariantSession {
         });
       await this.markOverwrites(tx);
     });
+    this.rows!.push(...made);
+    if (rewrites.length) {
+      // The rewrite's rows changed in the database: the variant step reads them again.
+      this.rows = null;
+      await this.load();
+    }
     this.intents = [];
   }
   private marks: {
@@ -1645,6 +1989,8 @@ export class VariantSession {
             from,
             options: optionKey(variant.options),
             fields: sentFieldsOf(variant),
+            variantId: variant.id,
+            itemId: variant.itemId,
           })),
         },
         previous: {},
@@ -1657,7 +2003,13 @@ export class VariantSession {
         },
         previous: {},
       };
-    return { sent: { kind: "rewrite", rewrite: { use: work.use } }, previous: {} };
+    return {
+      sent: {
+        kind: "rewrite",
+        rewrite: { use: work.use, matched: work.matched, added: work.added },
+      },
+      previous: {},
+    };
   }
 
   /** AUTO_OVERWRITE rows, RESOLVED at insert, before the call, so a lost response keeps them. */
@@ -1921,6 +2273,10 @@ export class VariantSession {
           if (!row.base[to]!.options) row.base[to]!.options = live[to].options;
           if (!row.base[from]!.options) row.base[from]!.options = live[from].options;
           await this.saveBases(tx, row);
+          // This write tracked `to` and `from` was tracked first (4.4): its keys open in
+          // this transaction, so no crash after it loses the seed side.
+          if (item.fields.tracked === true && row.base[to]!.tracked === true && live[from].fields.tracked)
+            await this.openKeys(tx, row.id, row.item, { side: from }, now);
         }
         await this.saveRejected(tx);
       } else if (work.kind === "create") {
@@ -2179,6 +2535,14 @@ export class VariantSession {
         });
       }
     }
+    // A new variant carries its tracking, which needs INVENTORY (section 10): the pass
+    // ends with the hold open, as for a closed delete gate, and sends nothing.
+    if (added.length && !switches.INVENTORY)
+      return passInternals
+        .endWith(this.ctx as never, "STRUCTURE_REWRITE_REFUSED", {
+          reason: "Inventory writes are off, and the rewrite adds variants.",
+        })
+        .then(() => STOPPED);
     const kept = new Set(matched.map((m) => m.variantId));
     const dropped = losing.filter((v) => !kept.has(v.id)).map((v) => v.id);
     const input = {
@@ -2207,8 +2571,10 @@ export class VariantSession {
     const present = new Set(written.map((v) => v.id));
     const winner = this.live[use]!;
     for (const { rowId } of work.matched) {
-      const row = this.rows!.find((r) => r.id === rowId)!;
-      const live = winner.find((v) => v.id === row.gid[use])!;
+      const row = this.rows!.find((r) => r.id === rowId);
+      // Booked a pass later (a lost response), a matched variant may be gone since.
+      const live = row && winner.find((v) => v.id === row.gid[use]);
+      if (!row || !live) continue;
       row.base[to] = { ...(row.base[to] ?? {}), options: live.options };
       await this.saveBases(tx, row);
     }
@@ -2344,6 +2710,21 @@ export async function useStoreStructure(actor: Actor, input: unknown) {
           `Deletes from ${shopName(use)} to ${shopName(loser)} are not approved. Using ${shopName(use)}'s options removes variants in ${shopName(loser)}, so approve that direction first, or make the options match by hand.`,
           409,
         );
+      // A variant the rewrite adds carries its tracking, which needs INVENTORY (section
+      // 10): the hold shows more variants in the chosen store than the link pairs.
+      if (!switches.INVENTORY) {
+        const shown = objectOf(objectOf(hold.details)?.[use] as Prisma.JsonValue);
+        const variants = Array.isArray(shown?.variants) ? shown.variants.length : 0;
+        const paired = await tx.variantMapping.count({
+          where: { productMappingId: link.id, state: "ACTIVE" },
+        });
+        if (variants > paired)
+          throw new DomainError(
+            "INVENTORY_WRITES_DISABLED",
+            `Inventory writes are off on the server. Using ${shopName(use)}'s options adds variants to ${shopName(loser)}, and a new variant is sent with its tracking, so it waits until inventory writes are on. Until then, make the options match by hand and the hold closes by itself.`,
+            409,
+          );
+      }
       const mode = jobMode(automation, switches, {
         trigger: { trigger: "owner", ownerAt: now },
         writes: true,

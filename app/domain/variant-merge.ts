@@ -465,6 +465,8 @@ export type VariantPlan = {
   missing: { rowId: string; side: Side; survivor: LiveVariant }[];
   /** Step 5: gone from both. */
   gone: string[];
+  /** A DELETE_HELD row whose own two variants are live again: the removal was a misread. */
+  restored: { rowId: string; live: Record<Side, LiveVariant> }[];
 };
 
 const blank = (sku: string | null | undefined) => !sku || !sku.trim();
@@ -485,6 +487,7 @@ export function decideVariants(
     present: [],
     missing: [],
     gone: [],
+    restored: [],
   };
   const byId = {
     A: new Map(live.A.map((variant) => [variant.id, variant])),
@@ -530,8 +533,12 @@ export function decideVariants(
     const a = at("A"),
       b = at("B");
     if (!a && !b) plan.gone.push(row.id);
-    else if (row.state !== "ACTIVE") continue;
-    else if (a && b) plan.present.push({ rowId: row.id, live: { A: a, B: b } });
+    else if (row.state !== "ACTIVE") {
+      // A GID is never reused: both of a held row's own variants live means no removal.
+      const own = { A: byId.A.get(row.gid.A), B: byId.B.get(row.gid.B) };
+      if (own.A && own.B)
+        plan.restored.push({ rowId: row.id, live: { A: own.A, B: own.B } });
+    } else if (a && b) plan.present.push({ rowId: row.id, live: { A: a, B: b } });
     else
       plan.missing.push({
         rowId: row.id,
