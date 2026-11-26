@@ -82,6 +82,13 @@ export const jobKeys = {
     `pass:${linkId}:${version}`,
   /** A pass or NEW_PRODUCT queued by an owner action. */
   byOwner: (key: string, auditId: string) => `${key}:owner:${auditId}`,
+  /** One unknown product on one store, at one version of its dirty row (5.3). */
+  newProduct: (shop: string, gid: string, version: bigint | number) =>
+    `new:${shop}:${gid}:${version}`,
+  feed: (runId: string) => `feed:${runId}`,
+  /** A media poll; a Retry starts a new one under its own key. */
+  media: (linkId: string, round: number | string) => `media:${linkId}:${round}`,
+  preview: (requestId: string) => `switch-on:${requestId}`,
 };
 
 export type JobTrigger = { trigger: "owner" | "automatic"; ownerAt?: Date };

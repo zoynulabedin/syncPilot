@@ -461,6 +461,11 @@ export function budgetBelowHalf(shopDomain: string, now = Date.now()) {
   return available < budget.maximumAvailable / 2;
 }
 
+/** The requestedQueryCost Shopify last reported for an operation, for contract test T15. */
+export function requestedCost(operationName: string) {
+  return costs.get(operationName) ?? null;
+}
+
 /** Keeps what Shopify said of the shop's bucket, and of this document's cost. */
 function remember(
   shop: string,

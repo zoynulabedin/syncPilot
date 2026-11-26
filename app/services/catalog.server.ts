@@ -227,11 +227,16 @@ export async function saveVariant(
   });
 }
 
-/** Called only by the leased worker; checkpoints advance after persistence of every complete page. */
+/**
+ * Called only by the leased worker; checkpoints advance after persistence of every
+ * complete page. `skipStock` (the switch-on preview's imports, WPAS-v2 5.2 step 3) skips
+ * the inventory phase and leaves InventorySnapshot as it was.
+ */
 export async function executeCatalogImport(
   snapshotId: string,
   shop: string,
   progress: Progress = async () => {},
+  options: { skipStock?: boolean } = {},
 ) {
   const snapshot = await prisma.catalogSnapshot.findUnique({
     where: { id: snapshotId },
@@ -391,7 +396,7 @@ export async function executeCatalogImport(
       },
     });
   }
-  if (checkpoint.phase === "inventory") {
+  if (checkpoint.phase === "inventory" && !options.skipStock) {
     const items = await prisma.variantSnapshot.findMany({
       where: {
         shopDomain: shop,
@@ -466,7 +471,8 @@ export async function executeCatalogImport(
   await progress();
   await prisma.$transaction(async (tx) => {
     const stale = { shopDomain: shop, generation: { lt: snapshot.generation } };
-    await tx.inventorySnapshot.deleteMany({ where: stale });
+    if (!options.skipStock)
+      await tx.inventorySnapshot.deleteMany({ where: stale });
     await tx.variantSnapshot.deleteMany({ where: stale });
     await tx.productSnapshot.deleteMany({ where: stale });
     await tx.locationSnapshot.deleteMany({ where: stale });

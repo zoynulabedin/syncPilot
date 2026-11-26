@@ -54,6 +54,7 @@ import {
   type Switches,
   type WriteTrigger,
 } from "../domain/write-gates";
+import { publishWhenDone } from "./copy-publish.server";
 import { databaseNow } from "./database-clock.server";
 import { markDirty, runIntakeOnce, signalSides } from "./intake.server";
 import { logger } from "./logger.server";
@@ -627,22 +628,27 @@ export async function markSettled(
     where: { id: keyId },
     include: { sides: true },
   });
-  if (!key || key.settledAt || key.agreed === null) return;
-  const mode =
-    targetMode ??
-    (
-      await tx.pairAutomation.findUnique({
-        where: { storePairId: key.storePairId },
-        select: { targetMode: true },
-      })
-    )?.targetMode ??
-    "MIRROR";
-  const target = targetOf(key.agreed, mode);
-  if (key.sides.length === 2 && key.sides.every((s) => s.seen === target))
-    await tx.stockKey.update({
-      where: { id: keyId },
-      data: { settledAt: now },
-    });
+  // A key settled before was done then: nothing new can follow from it.
+  if (!key || key.settledAt) return;
+  if (key.agreed !== null) {
+    const mode =
+      targetMode ??
+      (
+        await tx.pairAutomation.findUnique({
+          where: { storePairId: key.storePairId },
+          select: { targetMode: true },
+        })
+      )?.targetMode ??
+      "MIRROR";
+    const target = targetOf(key.agreed, mode);
+    if (key.sides.length === 2 && key.sides.every((s) => s.seen === target))
+      await tx.stockKey.update({
+        where: { id: keyId },
+        data: { settledAt: now },
+      });
+  }
+  // 4.4 Publishing: the transaction that makes a copy's last key done queues its publish.
+  await publishWhenDone(tx, keyId, now);
 }
 
 const jsonOrNull = (value: unknown) =>
@@ -810,6 +816,9 @@ async function observe(
       await tellProductLayer(tx, key, ctx, sideName as Side, now);
     if (["ANCHORED", "ACCEPTED"].includes(result.outcome))
       await markSettled(tx, key.id, now, automation.targetMode);
+    // A side held, blocked or not a value makes the key done for publishing (4.4).
+    else if (result.side.status !== "OK")
+      await publishWhenDone(tx, key.id, now);
     return result.outcome;
   });
 }
@@ -1639,6 +1648,7 @@ async function commitSeed(
           ...release,
         },
       });
+      await publishWhenDone(tx, key.id, now);
       return;
     }
     if (decision.kind === "WAIT" || decision.kind === "ACTIVATE") {

@@ -17,11 +17,14 @@ import { productSides, shopOfSide, type Side } from "../domain/sides";
 import { SyncError } from "../domain/sync";
 import { writeGates } from "../domain/write-gates";
 import { databaseNow } from "./database-clock.server";
+import { finishRuns, rearmCopies } from "./first-copy.server";
 import { markDirty } from "./intake.server";
+import "./new-product.server";
 import { activeLinks, holdSide } from "./product-guard.server";
 import "./product-pass.server";
 import { ShopMismatch } from "./product-reads.server";
 import { shopifyRequest } from "./shopify-client.server";
+import { signalPairSides } from "./stock-lane.server";
 import { STOPPED, jobHandlers, queueJob } from "./sync-engine.server";
 
 type Tx = Prisma.TransactionClient;
@@ -30,10 +33,11 @@ const MINUTE = 60_000;
 
 /**
  * The scheduler (WPAS-v2 section 6) and the product sweeps (5.6). Due dirty rows become
- * one PRODUCT_PASS per link, keyed by the link and its rows' versions; a job is created
- * only when a row's version is above its queuedVersion. A dirty row for a GID that no
- * link holds waits, unscheduled: NEW_PRODUCT is package 4's. Nothing is scheduled for a
- * pair outside run mode, so its dirty rows wait (section 9).
+ * one PRODUCT_PASS per link, keyed by the link and its rows' versions, or a NEW_PRODUCT
+ * for a GID that no link holds; a job is created only when a row's version is above its
+ * queuedVersion. While a first copy is RUNNING, an unlinked origin product in the run's
+ * snapshot waits for the feed instead (5.3), whether a delivery or a sweep marked it.
+ * Nothing is scheduled for a pair outside run mode, so its dirty rows wait (section 9).
  */
 
 /** The changed sweep runs every 15 minutes per store, the full sweep hourly. */
@@ -109,7 +113,7 @@ export async function pairTrigger(
   }
   return { trigger: "automatic" };
 }
-const triggerPayload = (trigger: JobTrigger): Prisma.InputJsonObject =>
+export const triggerPayload = (trigger: JobTrigger): Prisma.InputJsonObject =>
   trigger.trigger === "owner"
     ? {
         trigger: "owner",
@@ -168,6 +172,83 @@ async function schedulePasses(
     }
     return links.length;
   });
+}
+
+/**
+ * NEW_PRODUCT (5.3) for each due dirty row whose GID no link holds, keyed by the shop,
+ * the GID and the row's version. An origin product in a RUNNING first copy's snapshot
+ * waits for the feed, which links it, so none counts under the new-product guard.
+ */
+async function scheduleNewProducts(
+  automation: PairAutomation,
+  pair: StorePair,
+  trigger: JobTrigger,
+  now: Date,
+  limit: number,
+) {
+  return prisma.$transaction(async (tx) => {
+    const running = await tx.firstCopyRun.findFirst({
+      where: { workspaceId: automation.workspaceId, status: "RUNNING" },
+      orderBy: { startedAt: "asc" },
+    });
+    const waiting = running?.originShop ?? "";
+    const due = await tx.$queryRaw<
+      { id: string; shopDomain: string; gid: string; version: bigint }[]
+    >`
+      SELECT d.id, d."shopDomain", d.gid, d.version FROM "DirtyResource" d
+      WHERE d."workspaceId" = ${automation.workspaceId} AND d.kind = 'PRODUCT'
+        AND d."shopDomain" IN (${pair.sourceShop}, ${pair.targetShop})
+        AND d."nextRunAt" <= ${now}::timestamp AND d.version > d."queuedVersion"
+        AND d."productMappingId" IS NULL
+        AND NOT (d."shopDomain" = ${waiting} AND EXISTS (
+          SELECT 1 FROM "ProductSnapshot" s
+          WHERE s."shopDomain" = d."shopDomain" AND s."productGid" = d.gid))
+      ORDER BY d."nextRunAt", d.id
+      LIMIT ${limit}
+      FOR UPDATE OF d SKIP LOCKED`;
+    for (const row of due) {
+      await queueJob(tx, {
+        idempotencyKey: jobKeys.newProduct(row.shopDomain, row.gid, row.version),
+        workspaceId: automation.workspaceId,
+        operation: "NEW_PRODUCT",
+        sourceShop: pair.sourceShop,
+        targetShop: pair.targetShop,
+        lane: LANES.LIVE,
+        payload: {
+          ...triggerPayload(trigger),
+          shop: row.shopDomain,
+          gid: row.gid,
+          version: Number(row.version),
+        },
+        availableAt: now,
+      });
+      await tx.$executeRaw`UPDATE "DirtyResource" SET "queuedVersion" = version WHERE id = ${row.id}`;
+    }
+    return due.length;
+  });
+}
+
+/**
+ * Re-arm for unlinked rows (section 6): a row whose NEW_PRODUCT was cancelled, or dead-
+ * lettered over 15 minutes ago, or is gone, has its queuedVersion reset. One that ended
+ * held, by the guard or a row, keeps waiting for the owner's choice or a new delivery.
+ */
+export async function rearmNewProductRows(now: Date) {
+  const before = new Date(now.getTime() - DEAD_LETTER_RETRY_MS);
+  return prisma.$executeRaw`
+    UPDATE "DirtyResource" d SET "queuedVersion" = d."processedVersion"
+    FROM (
+      SELECT d2.id FROM "DirtyResource" d2
+      LEFT JOIN "SyncJob" j ON j."idempotencyKey" =
+        'new:' || d2."shopDomain" || ':' || d2.gid || ':' || d2."queuedVersion"::text
+      WHERE d2.kind = 'PRODUCT' AND d2."productMappingId" IS NULL
+        AND d2."queuedVersion" > d2."processedVersion"
+        AND (j.id IS NULL OR j.status = 'CANCELLED'
+          OR (j.status = 'DEAD_LETTER'
+            AND COALESCE(j."completedAt", j."updatedAt") < ${before}::timestamp))
+      LIMIT 500
+    ) due
+    WHERE d.id = due.id`;
 }
 
 /** Whether a sweep of this mode and side is already queued or running. */
@@ -335,7 +416,8 @@ export async function runProductSchedulerOnce(limit = 500) {
     where: { status: { not: "OFF" } },
   });
   let passes = 0,
-    sweeps = 0;
+    sweeps = 0,
+    newProducts = 0;
   for (const automation of automations) {
     const pair = await prisma.storePair.findFirst({
       where: {
@@ -346,17 +428,59 @@ export async function runProductSchedulerOnce(limit = 500) {
     });
     if (!pair) continue;
     const trigger = await pairTrigger(automation, now);
-    if (jobMode(automation, switches, { trigger, writes: true }).claim)
+    if (jobMode(automation, switches, { trigger, writes: true }).claim) {
       passes += await schedulePasses(automation, pair, trigger, now, limit);
+      newProducts += await scheduleNewProducts(
+        automation,
+        pair,
+        trigger,
+        now,
+        limit,
+      );
+    }
     if (jobMode(automation, switches, { trigger, writes: false }).claim)
       sweeps += await scheduleSweeps(automation, pair, trigger, now);
+  }
+  // A first copy that ended: an immediate full sweep and a signal on every key (5.2 step 8).
+  for (const { run } of await finishRuns(now)) {
+    const pair = await prisma.storePair.findFirst({
+      where: {
+        workspaceId: run.workspaceId,
+        status: "VERIFIED",
+        OR: [
+          { sourceShop: run.originShop, targetShop: run.targetShop },
+          { sourceShop: run.targetShop, targetShop: run.originShop },
+        ],
+      },
+    });
+    const automation = pair
+      ? await prisma.pairAutomation.findUnique({
+          where: { storePairId: pair.id },
+        })
+      : null;
+    if (!pair || !automation) continue;
+    await prisma.$transaction((tx) =>
+      queueFullSweeps(
+        tx,
+        {
+          automation,
+          pair,
+          trigger: { trigger: "owner", ownerAt: run.startedAt },
+          reason: `copy-end-${run.id}`,
+        },
+        now,
+      ),
+    );
+    await signalPairSides(automation, "OWNER");
   }
   let rearmed = 0;
   if (Date.now() - lastRearm >= MINUTE) {
     lastRearm = Date.now();
     rearmed = await rearmDirtyRows(now);
+    rearmed += await rearmNewProductRows(now);
+    rearmed += await rearmCopies(now);
   }
-  return { passes, sweeps, rearmed };
+  return { passes, sweeps, newProducts, rearmed };
 }
 
 /** Test hook: the next scheduler step re-arms at once. */
