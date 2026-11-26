@@ -225,13 +225,20 @@ async function rebaselinePair(
   tx: Tx,
   automation: PairAutomation,
   winner: "A" | "B",
+  now: Date,
 ) {
+  // The keys wake and their sides are signalled in this commit, so a crash before
+  // recovery's signals still leaves every re-baseline read due.
   const keys = await tx.$executeRaw`
     UPDATE "StockKey" SET "rebaselineFrom" = CASE
-      WHEN "seedSide" IS NOT NULL AND "settledAt" IS NULL THEN "seedSide" ELSE ${winner} END
+      WHEN "seedSide" IS NOT NULL AND "settledAt" IS NULL THEN "seedSide" ELSE ${winner} END,
+      "wakeAt" = LEAST("wakeAt", ${now}::timestamp)
     WHERE "storePairId" = ${automation.storePairId} AND state <> 'RETIRED'`;
+  // A BLOCKED side keeps its status, as on one key: its op or code still needs a person.
   await tx.$executeRaw`
-    UPDATE "StockKeySide" s SET status = 'OK'
+    UPDATE "StockKeySide" s SET
+      status = CASE WHEN left(s.status, 8) = 'BLOCKED_' THEN s.status ELSE 'OK' END,
+      "signalSeq" = s."signalSeq" + 1, "lastSignal" = 'RECOVERY'
     FROM "StockKey" k
     WHERE k.id = s."stockKeyId" AND k."storePairId" = ${automation.storePairId}
       AND k.state <> 'RETIRED' AND s."retiredAt" IS NULL`;
@@ -269,7 +276,7 @@ export async function resumePair(actor: Actor, input: unknown = {}) {
           409,
         );
       if (choice !== "COUNT_BOTH")
-        rebaselined = await rebaselinePair(tx, automation, choice);
+        rebaselined = await rebaselinePair(tx, automation, choice, now);
     }
     const resumed = await tx.pairAutomation.update({
       where: { id: automation.id },

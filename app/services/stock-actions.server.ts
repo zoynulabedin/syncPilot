@@ -89,6 +89,8 @@ async function resolveRows(
   keyId: string,
   codes: string[],
   resolution: string,
+  /** Only this side's rows; a row records its side in `field`. */
+  side?: Side,
 ) {
   await tx.syncConflict.updateMany({
     where: {
@@ -96,6 +98,7 @@ async function resolveRows(
       resourceId: keyId,
       code: { in: codes },
       status: "OPEN",
+      ...(side ? { field: side } : {}),
     },
     data: {
       status: "RESOLVED",
@@ -199,6 +202,7 @@ async function decideHeld(
         key.id,
         ["STOCK_HELD"],
         decision === "ACCEPT" ? "ACCEPTED" : "REJECTED",
+        item.side,
       );
       await audit(
         tx,
@@ -256,10 +260,14 @@ export async function setBothStock(actor: Actor, input: unknown) {
         data.status = "OK";
         data.needsAnchor = true;
       }
-      if (side.status === "BLOCKED_AMBIGUOUS" && side.openOpId) {
-        const op = await tx.stockOp.findUnique({
-          where: { id: side.openOpId },
-        });
+      // Any AMBIGUOUS op closes, also on a side an older Resume left OK.
+      const op = side.openOpId
+        ? await tx.stockOp.findUnique({ where: { id: side.openOpId } })
+        : null;
+      if (
+        side.openOpId &&
+        (side.status === "BLOCKED_AMBIGUOUS" || op?.status === "AMBIGUOUS")
+      ) {
         if (op?.status === "AMBIGUOUS")
           await tx.stockOp.update({
             where: { id: op.id },
@@ -354,6 +362,12 @@ export async function leaveBothInvalid(actor: Actor, input: unknown) {
   });
 }
 
+/** The user errors a resend answers that leave its write open, other than CONCURRENT. */
+const STOPPED_RUNNING = new Set([
+  "ADJUST_QUANTITIES_FAILED",
+  "SERVICE_UNAVAILABLE",
+]);
+
 /**
  * Landed or Did not land, on an ambiguous or stuck write (4.3, 4.5). "Did not land" is
  * offered on a stuck write only once a same-key resend stops answering that Shopify
@@ -390,15 +404,17 @@ export async function answerStockWrite(actor: Actor, input: unknown) {
         "There is no unresolved write to answer here.",
         409,
       );
+    // Under the key window, only a same-key resend's own answer, other than
+    // CONCURRENT, says Shopify stopped running it; a timeout or a throttle says nothing.
     if (
       !landed &&
       op.status === "SENT" &&
       !pastWindow &&
-      op.lastErrorCode === "IDEMPOTENCY_CONCURRENT_REQUEST"
+      !STOPPED_RUNNING.has(op.lastErrorCode ?? "")
     )
       throw new DomainError(
         "STILL_RUNNING",
-        "Shopify still reports this write as running, so it may yet land.",
+        "Shopify still reports this write as running, or has not answered since, so it may yet land.",
         409,
       );
     await tx.stockOp.update({
@@ -454,7 +470,8 @@ export async function answerStockWrite(actor: Actor, input: unknown) {
 
 /**
  * Re-baseline one key with a winner (4.5); also "Use A's" and "Use B's" on a
- * HELD_BASELINE key. A key with a `seedSide` and no `settledAt` takes that side.
+ * HELD_BASELINE key. The chosen store wins: only the pair-wide Re-baseline makes a key
+ * with a `seedSide` and no `settledAt` take that side.
  */
 export async function rebaselineStockKey(actor: Actor, input: unknown) {
   const { keyId, winner } = z
@@ -470,8 +487,7 @@ export async function rebaselineStockKey(actor: Actor, input: unknown) {
         "This stock item is not syncing yet.",
         409,
       );
-    const from =
-      key.seedSide && !key.settledAt ? (key.seedSide as Side) : winner;
+    const from = winner;
     await tx.stockKey.update({
       where: { id: key.id },
       data: { rebaselineFrom: from },

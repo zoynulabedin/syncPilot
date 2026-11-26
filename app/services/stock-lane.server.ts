@@ -757,6 +757,18 @@ async function observe(
       where: { storePairId: key.storePairId },
     });
     const ctx = { ...context, automation };
+    // A side owed a read after a refusal: which code refused its last op.
+    const last = s.needRead
+      ? await tx.stockOp.findFirst({
+          where: {
+            stockKeyId: key.id,
+            side: sideName,
+            status: { not: "SENT" },
+          },
+          orderBy: { firstSentAt: "desc" },
+          select: { status: true, lastErrorCode: true },
+        })
+      : null;
     const result = applyRead({
       key,
       side: s,
@@ -767,6 +779,7 @@ async function observe(
       now,
       observing: automation.status === "OBSERVING",
       size: await sizeContext(tx, ctx, sideName, now),
+      refusedCode: last?.status === "REFUSED" ? last.lastErrorCode : null,
       skipFence: sabotaged("NO_FENCE") || sabotaged("READ_WHILE_OPEN"),
     });
     if (result.outcome === "DISCARDED") return result.outcome;
@@ -1215,7 +1228,9 @@ async function resolveSide(
     if (op.nextAttemptAt && now < op.nextAttemptAt) return;
     if (backoff) return;
     const mode = modeOf(context, key, switches, now);
-    if (!mode.claim || !mode.writing || applyGatesClosed(mode.writing)) return;
+    // Not resent while writing is off: the key waits as a would-write does (Finish).
+    if (!mode.claim || !mode.writing || applyGatesClosed(mode.writing))
+      return "GATED" as const;
     const resent = await prisma.stockOp.updateMany({
       where: { id: op.id, status: "SENT" },
       data: { attempts: { increment: 1 }, lastSentAt: now },
@@ -1225,7 +1240,7 @@ async function resolveSide(
     const answer = await sendApply(op, mode.writing);
     await effect("resolve:after-send");
     await recordAnswer(op.id, answer);
-    return;
+    return "TRIED" as const;
   }
   // Past the key window: a read decides, allowed with the gates closed.
   if (backoff) return;
@@ -1237,7 +1252,7 @@ async function resolveSide(
     await shopAnswered(side.shopDomain);
   } catch {
     await shopFailed(side.shopDomain);
-    return;
+    return "TRIED" as const;
   }
   if (!read) return;
   const outcome = resolveExpired(op, read, limits);
@@ -1310,6 +1325,7 @@ async function resolveSide(
     await tx.$executeRaw`UPDATE "StockKey" SET "wakeAt" = LEAST("wakeAt", ${at}::timestamp) WHERE id = ${key.id}`;
     if (applied) await markSettled(tx, key.id, at);
   });
+  return "TRIED" as const;
 }
 
 // ---- One pass over claimed keys ----
@@ -1333,8 +1349,20 @@ async function loadKeys(ids: string[]) {
   });
 }
 
+/** What one pass did for its keys, for Finish. */
+type PassRecord = {
+  /** Keys the pass tried something on: an op resent or read, a read, a write. */
+  worked: Set<string>;
+  /** Sides the pass read, resolved or tried to write. */
+  touched: Set<string>;
+  /** Sides whose op RESOLVE could not resend, because writing is off. */
+  gated: Set<string>;
+  /** Each side's signalSeq when the pass began. */
+  seq: Map<string, bigint>;
+};
+
 /** Finish (4.2): release the lease and set `wakeAt` from state. */
-async function finish(workerId: string, keyId: string) {
+async function finish(workerId: string, keyId: string, pass: PassRecord) {
   await prisma.$transaction(async (tx) => {
     const now = await databaseNow(tx);
     const key = await lockKey(tx, keyId, workerId, now);
@@ -1358,15 +1386,50 @@ async function finish(workerId: string, keyId: string) {
     });
     const sides =
       key.state === "RETIRED" ? key.sides.filter((s) => s.openOpId) : key.sides;
+    const targetMode = automation?.targetMode ?? "MIRROR";
+    const retry = plus(now, stockLimits(automation?.limits).wouldWriteRetryMs);
+    // The pass did nothing, no signal came, and nothing became due that it did not
+    // try: what is due waits a would-write retry, so a key that keeps waking with
+    // nothing to do cannot shut other keys out of the claim.
+    const idle =
+      !pass.worked.has(key.id) &&
+      key.sides.every((s) => s.signalSeq === pass.seq.get(s.id)) &&
+      !key.sides.some(
+        (s) =>
+          !pass.touched.has(s.id) &&
+          (readable(s, now, backoff) ||
+            (key.state === "ACTIVE" &&
+              !writeBlocker(
+                { ...key, targetMode },
+                s,
+                otherOf(key, s.side),
+                now,
+                backoff.has(s.shopDomain),
+              ))),
+      );
     const wake = nextWake(
-      { ...key, targetMode: automation?.targetMode ?? "MIRROR" },
-      sides.map((state) => ({
-        state,
-        other: otherOf(key, state.side),
-        backoffUntil: backoff.get(state.shopDomain) ?? null,
-        op: ops.find((op) => op.id === state.openOpId) ?? null,
-      })),
+      { ...key, targetMode },
+      sides.map((state) => {
+        const op = ops.find((op) => op.id === state.openOpId) ?? null;
+        return {
+          state,
+          other: otherOf(key, state.side),
+          backoffUntil: backoff.get(state.shopDomain) ?? null,
+          // An op RESOLVE may not resend waits as a would-write does.
+          op:
+            op && pass.gated.has(state.id)
+              ? {
+                  ...op,
+                  nextAttemptAt:
+                    op.nextAttemptAt && op.nextAttemptAt > retry
+                      ? op.nextAttemptAt
+                      : retry,
+                }
+              : op,
+        };
+      }),
       now,
+      idle ? retry : null,
     );
     await tx.stockKey.update({
       where: { id: key.id },
@@ -1386,13 +1449,31 @@ async function stockPass(workerId: string, scope: LaneScope) {
     prisma,
     keys.map((k) => k.storePairId),
   );
+  const pass: PassRecord = {
+    worked: new Set(),
+    touched: new Set(),
+    gated: new Set(),
+    seq: new Map(
+      keys.flatMap((k) => k.sides.map((s) => [s.id, s.signalSeq] as const)),
+    ),
+  };
   // Settle earlier writes.
   for (const key of keys) {
     const context = contexts.get(key.storePairId);
     if (!context) continue;
     for (const side of key.sides)
-      if (side.openOpId)
-        await resolveSide(workerId, key, side, context, switches);
+      if (side.openOpId) {
+        pass.touched.add(side.id);
+        const outcome = await resolveSide(
+          workerId,
+          key,
+          side,
+          context,
+          switches,
+        );
+        if (outcome === "TRIED") pass.worked.add(key.id);
+        if (outcome === "GATED") pass.gated.add(side.id);
+      }
   }
   keys = await loadKeys(ids);
   // Read, shared across keys, grouped by store and location.
@@ -1438,7 +1519,12 @@ async function stockPass(workerId: string, scope: LaneScope) {
       entry.side.itemGid,
     );
     const context = contexts.get(entry.key.storePairId);
-    if (!read || !context) continue;
+    pass.touched.add(entry.side.id);
+    if (!read || !context) {
+      // A failed read was still a try: the store's backoff decides the next one.
+      pass.worked.add(entry.key.id);
+      continue;
+    }
     const outcome = await observe(
       workerId,
       entry.key.id,
@@ -1447,6 +1533,9 @@ async function stockPass(workerId: string, scope: LaneScope) {
       entry.captured,
       context,
     );
+    // A re-baseline side that only passed moved nothing until both sides pass.
+    if (!["PASSED", "DISCARDED", "LEASE_LOST"].includes(outcome))
+      pass.worked.add(entry.key.id);
     await effect("pass:observed");
     if (outcome === "PASSED") {
       const both = passed.get(entry.key.id) ?? {};
@@ -1461,10 +1550,13 @@ async function stockPass(workerId: string, scope: LaneScope) {
       both.A.read.kind === "VALUE" &&
       both.B.read.kind === "VALUE"
     ) {
-      await rebaseline(workerId, keyId, {
-        A: both.A,
-        B: both.B,
-      });
+      if (
+        await rebaseline(workerId, keyId, {
+          A: both.A,
+          B: both.B,
+        })
+      )
+        pass.worked.add(keyId);
       await effect("pass:rebaselined");
     }
   // Write each writable side; the fenced transaction checks it again.
@@ -1487,13 +1579,15 @@ async function stockPass(workerId: string, scope: LaneScope) {
         writeBackoff.has(side.shopDomain),
       );
       if (blocker) continue;
+      pass.touched.add(side.id);
+      pass.worked.add(key.id);
       const planned = await planWrite(workerId, key.id, side.side, context);
       if (!planned) continue;
       await effect("pass:planned");
       await sendAndRecord(planned);
     }
   }
-  for (const key of keys) await finish(workerId, key.id);
+  for (const key of keys) await finish(workerId, key.id, pass);
   await effect("pass:finished");
   return ids.length;
 }
@@ -1758,10 +1852,13 @@ export async function openLocationKeys(
     locationMappingId: string;
     location: Record<Side, string>;
     levels: Record<Side, Map<string, StockRead>>;
+    /** Only these variant rows; all of the pair's when absent. */
+    rows?: Awaited<ReturnType<typeof activeVariantRows>>;
   },
   now: Date,
 ) {
-  const rows = await activeVariantRows(tx, input.workspaceId, input.pair);
+  const rows =
+    input.rows ?? (await activeVariantRows(tx, input.workspaceId, input.pair));
   let opened = 0;
   for (const { row, sides } of rows) {
     const items = { A: sides.A.inventoryGid, B: sides.B.inventoryGid };
@@ -1813,6 +1910,48 @@ export async function openLocationKeys(
       now,
     );
     opened++;
+  }
+  return opened;
+}
+
+/** Variant rows per transaction when a new location's keys open. */
+const LOCATION_KEY_BATCH = 200;
+
+/**
+ * Opens a new location's keys after its mapping row commits, 200 variant rows a short
+ * transaction, so a large catalog never holds one transaction open. It stops if the
+ * pair is no longer paused or the mapping is gone; a key still missing is opened later
+ * as any missing key is (4.4). Returns how many keys opened.
+ */
+export async function openLocationKeysInBatches(
+  input: Omit<Parameters<typeof openLocationKeys>[1], "rows">,
+) {
+  const rows = await activeVariantRows(prisma, input.workspaceId, input.pair);
+  let opened = 0;
+  for (let at = 0; at < rows.length; at += LOCATION_KEY_BATCH) {
+    const batch = rows.slice(at, at + LOCATION_KEY_BATCH);
+    const count = await prisma.$transaction(
+      async (tx) => {
+        const automation = await tx.pairAutomation.findUnique({
+          where: { storePairId: input.pair.id },
+          select: { status: true },
+        });
+        if (automation && !["PAUSED", "OFF"].includes(automation.status))
+          return null;
+        const mapping = await tx.locationMapping.count({
+          where: { id: input.locationMappingId },
+        });
+        if (!mapping) return null;
+        return openLocationKeys(
+          tx,
+          { ...input, rows: batch },
+          await databaseNow(tx),
+        );
+      },
+      { timeout: 15_000 },
+    );
+    if (count === null) break;
+    opened += count;
   }
   return opened;
 }
@@ -1964,13 +2103,23 @@ export async function checkIntegrity(storePairId: string) {
   });
   if (!keys.length) return [];
   const ids = keys.map((k) => k.id);
-  const sums = await prisma.$queryRaw<
-    { stockKeyId: string; agreedAfter: number | null; deltas: number }[]
-  >`
+  const sums: {
+    stockKeyId: string;
+    agreedAfter: number | null;
+    deltas: number;
+  }[] = [];
+  const openOld: { stockKeyId: string; shopDomain: string }[] = [];
+  // 1,000 keys a statement, well under PostgreSQL's bind limit.
+  for (let at = 0; at < ids.length; at += ID_CHUNK) {
+    const chunk = ids.slice(at, at + ID_CHUNK);
+    sums.push(
+      ...(await prisma.$queryRaw<
+        { stockKeyId: string; agreedAfter: number | null; deltas: number }[]
+      >`
     WITH last AS (
       SELECT DISTINCT ON (e."stockKeyId") e."stockKeyId", e."agreedAfter", e.at, e.id
       FROM "StockEvent" e
-      WHERE e."stockKeyId" IN (${Prisma.join(ids)})
+      WHERE e."stockKeyId" IN (${Prisma.join(chunk)})
         AND e.kind IN ('CHECKPOINT','SEED','MANUAL','REBASELINE','BOTH_INVALID')
       ORDER BY e."stockKeyId", e.at DESC, e.id DESC
     )
@@ -1978,19 +2127,44 @@ export async function checkIntegrity(storePairId: string) {
     FROM last l LEFT JOIN "StockEvent" o ON o."stockKeyId" = l."stockKeyId"
       AND o.kind IN ('OBSERVED_ORDER','OBSERVED_EDIT')
       AND (o.at, o.id) > (l.at, l.id)
-    GROUP BY l."stockKeyId", l."agreedAfter"`;
-  const openOld = await prisma.stockOp.findMany({
-    where: {
-      stockKeyId: { in: ids },
-      status: "SENT",
-      firstSentAt: { lt: plus(now, -context.limits.keyWindowMs) },
-    },
-    select: { stockKeyId: true },
-  });
+    GROUP BY l."stockKeyId", l."agreedAfter"`),
+    );
+    openOld.push(
+      ...(await prisma.stockOp.findMany({
+        where: {
+          stockKeyId: { in: chunk },
+          status: "SENT",
+          firstSentAt: { lt: plus(now, -context.limits.keyWindowMs) },
+        },
+        select: { stockKeyId: true, shopDomain: true },
+      })),
+    );
+  }
+  const sumOf = new Map(sums.map((row) => [row.stockKeyId, row]));
+  // A store whose last call failed is out: its old write waits for it (4.7, 40 h row).
+  const out = new Set(
+    (
+      await prisma.shopStockHealth.findMany({
+        where: {
+          shopDomain: {
+            in: [context.pair.sourceShop, context.pair.targetShop],
+          },
+          OR: [{ state: { not: "OK" } }, { nextTryAt: { gt: now } }],
+        },
+        select: { shopDomain: true },
+      })
+    ).map((row) => row.shopDomain),
+  );
+  // More due keys than one claim takes is a backlog, as after Resume or Sync now.
+  const backlog =
+    keys.filter(
+      (k) =>
+        k.wakeAt && k.wakeAt <= now && (!k.leaseUntil || k.leaseUntil < now),
+    ).length > STOCK_CLAIM_BATCH;
   const gatesOpen = switches.SYNC && switches.INVENTORY;
   const mismatched: { keyId: string; reason: string }[] = [];
   for (const key of keys) {
-    const sum = sums.find((row) => row.stockKeyId === key.id);
+    const sum = sumOf.get(key.id);
     if (
       sum &&
       sum.agreedAfter !== null &&
@@ -1999,7 +2173,10 @@ export async function checkIntegrity(storePairId: string) {
       mismatched.push({ keyId: key.id, reason: "SUM" });
       continue;
     }
-    if (gatesOpen && openOld.some((op) => op.stockKeyId === key.id)) {
+    if (
+      gatesOpen &&
+      openOld.some((op) => op.stockKeyId === key.id && !out.has(op.shopDomain))
+    ) {
       mismatched.push({ keyId: key.id, reason: "OPEN_PAST_WINDOW" });
       continue;
     }
@@ -2024,6 +2201,7 @@ export async function checkIntegrity(storePairId: string) {
       continue;
     }
     if (
+      !backlog &&
       mode.claim &&
       key.wakeAt &&
       now.getTime() - key.wakeAt.getTime() > 10 * 60_000 &&
@@ -2103,7 +2281,20 @@ async function sweepPass(scope: LaneScope) {
       }
     }
     if (due(state.nightly, NIGHTLY_MS, now)) {
-      if (state.nightly) await checkIntegrity(automation.storePairId);
+      // A failed check waits for the next night, and its time is saved, so it is not
+      // run again on every loop.
+      if (state.nightly)
+        await checkIntegrity(automation.storePairId).catch((error) =>
+          logger.error(
+            {
+              storePairId: automation.storePairId,
+              code: "STOCK_INTEGRITY_FAILED",
+              message:
+                error instanceof Error ? error.message.slice(0, 300) : "",
+            },
+            "Nightly stock integrity check failed; it runs again tomorrow",
+          ),
+        );
       next.nightly = now.toISOString();
     }
     if (

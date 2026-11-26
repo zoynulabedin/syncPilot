@@ -4,7 +4,7 @@
  * seed. The services hold the transactions; every rule is decided here.
  */
 import { SyncError } from "./sync";
-import { blockedStatus, type ApplyAnswer } from "./stock-codes";
+import { blockedStatus, classifyCode, type ApplyAnswer } from "./stock-codes";
 
 /** What one SyncPilotStockRead node says about one item at one location. */
 export type StockRead =
@@ -388,6 +388,8 @@ export type ObserveInput = {
   /** OBSERVING: holds and stops are logged, not applied, and the read goes on. */
   observing: boolean;
   size: SizeContext;
+  /** The code of this side's last op, when that op ended REFUSED. */
+  refusedCode?: string | null;
   /** Test-only sabotage: skip the epoch and open-op check of step 1. */
   skipFence?: boolean;
 };
@@ -403,7 +405,8 @@ export type ObserveOutcome =
   | "HELD"
   | "DELAYED"
   | "STOPPED"
-  | "ACCEPTED";
+  | "ACCEPTED"
+  | "BLOCKED";
 export type ObserveResult = {
   outcome: ObserveOutcome;
   side: SideState;
@@ -452,6 +455,10 @@ export function applyRead(input: ObserveInput): ObserveResult {
     s.status = read.kind;
     s.needsAnchor = true;
     s.readSeq = q;
+    // Nothing waits for a read any more: the anchor takes the next number as it is.
+    s.needRead = false;
+    s.largeSince = null;
+    s.largeDelta = null;
     events.push({ kind: "SKIPPED", side: s.side, note: read.kind });
     return result("NON_VALUE", { gone: read.kind === "GONE" });
   }
@@ -539,6 +546,12 @@ export function applyRead(input: ObserveInput): ObserveResult {
   const seen = s.seen ?? v;
   const d = v - seen;
   if (d === 0) {
+    // Shopify refused the item or location, yet the store shows the same number at an
+    // active level: blocked with Retry, never a loop of writes.
+    const invalidTarget =
+      s.needRead &&
+      !!input.refusedCode &&
+      classifyCode(input.refusedCode).kind === "INVALID_TARGET";
     s.seenCommitted = c;
     s.readSeq = q;
     if (s.needRead)
@@ -552,6 +565,16 @@ export function applyRead(input: ObserveInput): ObserveResult {
     s.putBack = false;
     s.largeSince = null;
     s.largeDelta = null;
+    if (invalidTarget) {
+      s.status = blockedStatus(input.refusedCode!);
+      events.push({
+        kind: "FAILED",
+        side: s.side,
+        storeAfter: v,
+        note: `${input.refusedCode}, while the store shows an active level: blocked until Retry`,
+      });
+      return result("BLOCKED");
+    }
     return result("UNCHANGED");
   }
 
@@ -668,7 +691,8 @@ export function applyRead(input: ObserveInput): ObserveResult {
   s.needRead = false;
   const edit = c - prev !== -d;
   if (edit) {
-    s.lastEditAt = now;
+    // An edit accepted inside a recovery window never counts toward the pair stop.
+    if (!size.inRecovery) s.lastEditAt = now;
     if (
       !s.editWindowStart ||
       now.getTime() - s.editWindowStart.getTime() >= limits.rateWindowMs
@@ -721,6 +745,9 @@ export function applyRebaseline(
     state.needsAnchor = false;
     state.heldDelta = null;
     state.putBack = false;
+    state.needRead = false;
+    state.largeSince = null;
+    state.largeDelta = null;
     state.status = "OK";
     state.readSeq = entry.q;
   }
@@ -986,25 +1013,17 @@ export function applyWriteResult(
         "AUTH",
       );
     case "GATE_CLOSED":
-      return stillSent({ lastErrorCode: answer.code }, "NONE");
-    case "INVALID_TARGET": {
-      close(side);
-      signal(side, "VERIFY");
-      return {
-        op: { status: "REFUSED", lastErrorCode: answer.code, resolvedAt: now },
-        side,
-        shop: "OK",
-        events: [
-          {
-            kind: "REFUSED",
-            side: side.side,
-            opId: op.id,
-            note: answer.code,
-          },
-        ],
-        wakeNow: true,
-      };
-    }
+      // Nothing was sent; the same key is tried again once a would-write would be.
+      return stillSent(
+        {
+          lastErrorCode: answer.code,
+          nextAttemptAt: plus(now, limits.wouldWriteRetryMs),
+        },
+        "NONE",
+      );
+    case "INVALID_TARGET":
+      // As a refusal: the read then classifies the side, or blocks it (Observe 5).
+      return refused(answer.code);
     case "NEGATIVE": {
       close(side);
       signal(side, "VERIFY");
@@ -1168,11 +1187,19 @@ export function nextWake(
     op: { status: string; nextAttemptAt: Date | null } | null;
   }[],
   now: Date,
+  /**
+   * After a pass that did nothing for this key: what was already due waits until
+   * then, so a key that keeps waking with nothing to do cannot shut others out.
+   */
+  idleUntil: Date | null = null,
 ): Date | null {
   let wake: Date | null = null;
+  const due = idleUntil && idleUntil > now ? idleUntil : now;
   const consider = (at: Date | null, backoffUntil: Date | null) => {
     let when = at && at > now ? at : now;
     if (backoffUntil && backoffUntil > when) when = backoffUntil;
+    // Only what is due now with nothing to wait for waits for idleUntil.
+    else if (when <= now) when = due;
     if (!wake || when < wake) wake = when;
   };
   for (const { state, other, backoffUntil, op } of sides) {
@@ -1181,10 +1208,12 @@ export function nextWake(
       continue;
     }
     if (isHeldOrBlocked(state.status)) continue;
-    if (isDirty(state) || state.needRead) {
+    if (isDirty(state)) {
       consider(state.readNotBefore, backoffUntil);
       continue;
     }
+    // A clean side's needRead waits for a signal, and its write waits with it.
+    if (state.needRead) continue;
     const target = targetOf(key.agreed, key.targetMode);
     if (
       state.status === "OK" &&

@@ -39,3 +39,8 @@ The added field adapters cover selected SEO title/description, SKU, taxability a
 - Decide whether to implement structural catalog adapters (product creation, options, media, metafields, collections) or a Shopify-connected shared stock authority; otherwise drop the unused `CatalogOperation` table in a reviewed migration.
 
 These are explicit release boundaries. Do not label the full master specification or production deployment complete until their empirical gates pass.
+
+## Two-way sync build deviations
+
+- Stock lane, section 6 ("work keys, up to 4 at a time per shop"): a pass works its claimed keys one after another. Reads are grouped by store and location and run in parallel, so the Shopify calls are batched; only the per-key transactions and writes are sequential. A reviewer judged this acceptable as long as it is logged here. It is not changed.
+- Stock lane, section 4.2 Finish: a key whose pass did nothing (no op resent or read, no read tried, no write tried, no signal arrived, and nothing became due that the pass did not try) waits a would-write retry (60 s) before what was already due wakes it again; a wait for a store's backoff keeps its own time, and a new signal still wakes the key at once. This keeps a key that wakes with nothing to do, such as a re-baseline key whose other store reads as gone, from filling every claim of 25 keys, while the claim order stays lowest `agreed` first, then oldest `wakeAt`.
