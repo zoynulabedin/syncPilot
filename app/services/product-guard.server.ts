@@ -45,7 +45,8 @@ export type Reservation = { kind: GuardKind; side: Side; units: number };
 /**
  * Reserves units for each kind, or holds it. `automation` must be locked by this
  * transaction. Returns the kinds refused, as `kind:side` keys; a kind already held is
- * refused without counting.
+ * refused without counting, even for a reservation of 0 units (a link the window has
+ * already counted).
  */
 export async function reserveGuard(
   tx: Tx,
@@ -63,9 +64,9 @@ export async function reserveGuard(
   let changed = false;
   let links: number | undefined;
   for (const { kind, side, units } of input.reservations) {
-    if (units <= 0) continue;
     const key = holdKey(kind, side);
     const hold = holds[key];
+    if (units <= 0 && !hold?.held) continue;
     if (hold?.held) {
       // The hold counts what it holds and names the links, for the owner's choice.
       holds[key] = {

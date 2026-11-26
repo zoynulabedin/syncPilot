@@ -403,11 +403,12 @@ export class FakeShopify {
       ] as const)
         if (typeof input[field] === "string")
           product[field] = input[field] as string;
+      // SEOInput as one object that replaces both sub-fields: the cautious reading until
+      // T8 says otherwise, so a sub-field left out is cleared.
       if (input.seo && typeof input.seo === "object") {
         const seo = input.seo as { title?: string; description?: string };
-        if (seo.title !== undefined) product.seoTitle = seo.title || null;
-        if (seo.description !== undefined)
-          product.seoDescription = seo.description || null;
+        product.seoTitle = seo.title || null;
+        product.seoDescription = seo.description || null;
       }
       if (typeof input.category === "string") product.categoryId = input.category;
       if (this.normalising.has(this.owner.get(product.id)!))

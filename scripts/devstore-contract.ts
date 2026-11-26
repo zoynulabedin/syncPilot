@@ -1,7 +1,7 @@
 /**
  * Contract tests on a development store (WPAS-v2 section 14, stage 4), the stock cases
- * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18.
- * Later packages add their cases here.
+ * of package 2: T1, T2 for the app's own adjustments, T3, T4, T5, T11, T12, T16, T18;
+ * and package 3's product field cases T8 and T13. Later packages add their cases here.
  *
  * It refuses unless `shop.plan.partnerDevelopment` is true on the named shop, and uses
  * only the one product it creates. Writes go through shopifyRequest with the run's own
@@ -26,6 +26,11 @@ import {
   STOCK_READ_QUERY,
 } from "../app/domain/sync-operations";
 import { writeGates } from "../app/domain/write-gates";
+import {
+  caseT13,
+  caseT8,
+  type Request as ProductRequest,
+} from "./lib/contract-products";
 
 // Appendix A, verbatim: the preflight read, the create, the variant update, the delete.
 export const PREFLIGHT_QUERY = `#graphql
@@ -110,14 +115,17 @@ const PRODUCT_DELETE_MUTATION = `#graphql
   }
 `;
 
+/** Every case, in section 14's order: the stock cases and the product cases with them. */
 export const STOCK_CASES = [
   "T1",
   "T2",
   "T3",
   "T4",
   "T5",
+  "T8",
   "T11",
   "T12",
+  "T13",
   "T16",
   "T18",
 ] as const;
@@ -479,7 +487,37 @@ async function person(ctx: CaseContext, instruction: string) {
 async function runCase(name: Case, ctx: CaseContext): Promise<Result> {
   const { tools, deps } = ctx;
   const item = ctx.deny.inventoryItem.id;
+  // The product cases' requests: this shop, the run's own switches, trigger owner.
+  const products = (<T>(document: string, variables: Record<string, unknown>) =>
+    deps.request(ctx.shop, document, variables, {
+      trigger: "owner",
+    }) as Promise<T>) as ProductRequest;
   switch (name) {
+    case "T8": {
+      // Product field round trips; a pass's SEO input must keep the untouched sub-field.
+      const trips = await caseT8(products, ctx.product.id);
+      return {
+        case: name,
+        status: trips.some((t) => t.untouched?.required && !t.untouched.survived)
+          ? "FAIL"
+          : "RECORDED",
+        details: { trips },
+      };
+    }
+    case "T13": {
+      // Which edits fire products/update and move updatedAt.
+      const edits = await caseT13(
+        products,
+        ctx.product.id,
+        async (since) =>
+          (await deps.deliveries(ctx.shop, since, [ctx.product.id])).filter(
+            (row) => row.topic === "PRODUCTS_UPDATE",
+          ).length,
+        30_000,
+        deps.wait,
+      );
+      return { case: name, status: "RECORDED", details: { edits } };
+    }
     case "T1": {
       // Same-key resend after a success answers success though the number has moved.
       const before = await tools.read(item);

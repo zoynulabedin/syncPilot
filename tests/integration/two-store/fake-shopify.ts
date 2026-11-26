@@ -352,6 +352,19 @@ export class FakeShopify {
         };
       case "SyncPilotChangedProducts":
         return this.changed(store, variables);
+      // The full product sweep Sync now queues (package 3): the store's products, one page.
+      case "SyncPilotProductSweepPage":
+        return {
+          shop: { myshopifyDomain: shopDomain },
+          productsCount: { count: store.products.size, precision: "EXACT" },
+          products: {
+            nodes: [...store.products.entries()].map(([id, product]) => ({
+              id,
+              updatedAt: product.updatedAt.toISOString(),
+            })),
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        };
       default:
         throw new SyncError(
           "PARTIAL_GRAPHQL_ERROR",

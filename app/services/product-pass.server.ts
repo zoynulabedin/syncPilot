@@ -9,7 +9,13 @@ import {
   type WriteIntent,
 } from "@prisma/client";
 import prisma from "../db.server";
-import { holdKey, readHolds, type GuardKind } from "../domain/guard-limits";
+import {
+  bucketStart,
+  guardWindows,
+  holdKey,
+  readHolds,
+  type GuardKind,
+} from "../domain/guard-limits";
 import { jobTrigger, type JobTrigger } from "../domain/job-operations";
 import {
   PRODUCT_FIELDS_MUTATION,
@@ -23,6 +29,7 @@ import {
   loopSuspected,
   mergeTags,
   productFieldsOf,
+  productUpdateInput,
   sameIgnoringWhitespace,
   sameValue,
   type ProductField,
@@ -81,9 +88,13 @@ export const passSabotage = {
 };
 /** Test-only crash points between the effects of a mutation. */
 export const passHooks: {
-  effect?: (point: "intent-committed" | "mutation-returned" | "bases-committed") =>
-    | void
-    | Promise<void>;
+  effect?: (
+    point:
+      | "before-intent"
+      | "intent-committed"
+      | "mutation-returned"
+      | "bases-committed",
+  ) => void | Promise<void>;
 } = {};
 
 export type GuardChoice = {
@@ -125,10 +136,25 @@ const baseOf = (side: LinkSide): Base =>
   side.base && typeof side.base === "object" && !Array.isArray(side.base)
     ? ({ ...(side.base as Record<string, unknown>) } as Base)
     : {};
-type Rejected = Record<
-  string,
-  { sourceHash: string; targetHash: string; message: string; at: string }
->;
+/**
+ * A side's `rejected` map: values Shopify refused (5.4 Rejected values) or that are never
+ * sent, by field or `tag:<tag>`, and decisions a guard hold left unwritten, by
+ * `pin:<field>` or `pin:tag:<tag>`. Each holds the hashes of both values when it was
+ * made, the other side's as the source and this side's as the target, and stands only
+ * while neither value changes. A pin's winner is the other side.
+ */
+type RejectedEntry = {
+  sourceHash: string;
+  targetHash: string;
+  message?: string;
+  kind?: string;
+  at: string;
+};
+type Rejected = Record<string, RejectedEntry>;
+const PIN = "pin:";
+/** Never sent until contract test T8 settles how productUpdate clears a category. */
+const CATEGORY_REMOVAL =
+  "Removing a category is not synced yet. Clear it by hand in this store, or set a category in either store.";
 const rejectedOf = (side: LinkSide): Rejected =>
   side.rejected &&
   typeof side.rejected === "object" &&
@@ -368,13 +394,25 @@ type Pending = {
   rejectedClear: Record<Side, Set<string>>;
   closes: { id: string; status: "APPLIED" | "NOT_APPLIED" }[];
   marks: { intentId: string; field: string; landed: boolean | "unknown" }[];
+  /** Pins set, or removed (null), by key in a side's `rejected` map. */
+  pins: Record<Side, Map<string, RejectedEntry | null>>;
+  /** Values never sent, recorded as refused: written to `to`, from the other side. */
+  rejectAdd: { to: Side; field: string; values: Values; message: string }[];
 };
+type Values = Record<Side, unknown>;
 const emptyPending = (): Pending => ({
   base: { A: {}, B: {} },
   tags: new Map(),
   rejectedClear: { A: new Set(), B: new Set() },
   closes: [],
   marks: [],
+  pins: { A: new Map(), B: new Map() },
+  rejectAdd: [],
+});
+const entryFor = (values: Values, to: Side, now: Date): RejectedEntry => ({
+  sourceHash: hash(values[otherSide(to)]),
+  targetHash: hash(values[to]),
+  at: now.toISOString(),
 });
 
 type State = {
@@ -392,6 +430,14 @@ type State = {
   leftWaiting: boolean;
   lastWrite: Partial<Record<Side, Date>>;
   staleAccepted: Side[];
+  renew: () => Promise<void>;
+  /** CHANGED_FIELDS keys this link already counts for in the guard's window. */
+  counted: Set<string>;
+  /** Undo found what its hold left unwritten, still standing, and rebased it. */
+  undoApplied: boolean;
+  /** Mutations not sent for lack of writing mode, all recorded at the end (WOULD_WRITE). */
+  wouldWrite: Record<string, unknown>[];
+  wouldReason?: string;
 };
 
 /** Applies what the pass learned, inside a fenced transaction. */
@@ -399,13 +445,30 @@ async function savePending(tx: Tx, state: State, now: Date) {
   const { pending, ctx } = state;
   const data: Partial<Record<Side, Prisma.LinkSideUpdateManyMutationInput>> =
     {};
+  const observing = ctx.automation.status === "OBSERVING";
   for (const side of SIDES) {
     const moves = pending.base[side];
     const clears = pending.rejectedClear[side];
-    if (!Object.keys(moves).length && !clears.size) continue;
-    if (ctx.automation.status === "OBSERVING") continue;
+    const pins = pending.pins[side];
+    const adds = pending.rejectAdd.filter((item) => item.to === side);
+    if (
+      !Object.keys(moves).length &&
+      !clears.size &&
+      !pins.size &&
+      !adds.length
+    )
+      continue;
+    if (observing) continue;
     state.base[side] = { ...state.base[side], ...moves };
     for (const field of clears) delete state.rejected[side][field];
+    for (const [key, pin] of pins)
+      if (pin) state.rejected[side][key] = pin;
+      else delete state.rejected[side][key];
+    for (const item of adds)
+      state.rejected[side][item.field] = {
+        ...entryFor(item.values, side, now),
+        message: item.message,
+      };
     data[side] = {
       base: json(state.base[side]),
       rejected: json(state.rejected[side]),
@@ -441,6 +504,21 @@ async function savePending(tx: Tx, state: State, now: Date) {
           details: { path: ["side"], equals: side },
         },
         data: { status: "RESOLVED", resolvedAt: now, resolution: "AUTO" },
+      });
+  // A value never sent shows in Needs a look as a field that could not be written.
+  if (!observing)
+    for (const { to, field, values, message } of pending.rejectAdd)
+      await tx.syncConflict.create({
+        data: {
+          workspaceId: ctx.link.workspaceId,
+          jobId: ctx.job.id,
+          code: "FIELD_REJECTED",
+          resourceId: ctx.link.id,
+          field,
+          sourceValue: json(values.A),
+          targetValue: json(values.B),
+          details: json({ side: to, link: ctx.link.id, message }),
+        },
       });
   state.pending = emptyPending();
 }
@@ -545,19 +623,35 @@ const currentTagBase = (state: State) => {
   return [...tags].sort();
 };
 
+/**
+ * This side still holds the value a refused or never-sent write recorded, as its source
+ * or as its target: no change to carry, so its echo reads nothing more. Should the other
+ * side's value have moved, that side's own dirty row brings the pass that decides again.
+ */
+function standsRejected(state: State, side: Side, key: string, value: unknown) {
+  const own = state.rejected[side][key],
+    other = state.rejected[otherSide(side)][key];
+  return own?.targetHash === hash(value) || other?.sourceHash === hash(value);
+}
+
 function differsFromBase(state: State, side: Side) {
   const live = state.reads[side];
   if (!live) return false;
   const base = currentBase(state, side);
   if (
     PRODUCT_FIELD_NAMES.some(
-      (field) => !sameValue(field, live.fields[field], base[field] ?? null),
+      (field) =>
+        !sameValue(field, live.fields[field], base[field] ?? null) &&
+        !standsRejected(state, side, field, live.fields[field]),
     )
   )
     return true;
-  const tags = currentTagBase(state);
-  return (
-    JSON.stringify([...new Set(live.tags)].sort()) !== JSON.stringify(tags)
+  const tags = new Set(currentTagBase(state));
+  const own = new Set(live.tags);
+  return [...new Set([...tags, ...own])].some(
+    (tag) =>
+      own.has(tag) !== tags.has(tag) &&
+      !standsRejected(state, side, `tag:${tag}`, own.has(tag)),
   );
 }
 
@@ -597,8 +691,25 @@ async function readSides(
         return reschedule(ctx, STALE_RETRY_MS, "STALE_READ", {
           staleTries: tries + 1,
         });
-      // The relation of the two times is undocumented: never retry forever.
+      // The relation of the two times is undocumented: never retry forever. The read
+      // is accepted and logged, as Observe 3 does (5.4).
       state.staleAccepted.push(side);
+      await prisma.auditEvent.create({
+        data: {
+          actor: "system:pass",
+          shopDomain: shopOfSide(ctx.pair, side),
+          workspaceId: ctx.link.workspaceId,
+          action: "STALE_READ_ACCEPTED",
+          resourceType: "ProductMapping",
+          resourceId: ctx.link.id,
+          details: {
+            side,
+            readUpdatedAt: live.updatedAt,
+            lastWriteUpdatedAt: lastWrite.toISOString(),
+            tries,
+          },
+        },
+      });
     }
   }
   for (const side of sides)
@@ -712,29 +823,63 @@ type Planned = {
     winner: Side;
     tie: boolean;
     times: Record<Side, string | null>;
+    pinned?: boolean;
   }[];
   tagsAdd: string[];
   tagsRemove: string[];
 };
 
-/** Whether a refused value still stands: neither side's value has changed since. */
-function stillRejected(
-  state: State,
-  to: Side,
-  field: string,
-  values: Record<Side, unknown>,
-) {
-  const entry = state.rejected[to][field];
-  if (!entry) return false;
-  const from = otherSide(to);
-  if (
-    entry.sourceHash === hash(values[from]) &&
-    entry.targetHash === hash(values[to])
-  )
-    return true;
-  state.pending.rejectedClear[to].add(field);
-  return false;
+/**
+ * Whether a refused value still stands: neither side's value has changed since. It
+ * stands in either direction, so the app's own writes to one store, which move its
+ * updatedAt, cannot turn the same two values into a write the other way.
+ */
+function stillRejected(state: State, field: string, values: Values) {
+  let stands = false;
+  for (const to of SIDES) {
+    const entry = state.rejected[to][field];
+    if (!entry) continue;
+    if (
+      entry.sourceHash === hash(values[otherSide(to)]) &&
+      entry.targetHash === hash(values[to])
+    )
+      stands = true;
+    else state.pending.rejectedClear[to].add(field);
+  }
+  return stands;
 }
+
+/** This side's pin for a field or `tag:<tag>`, with what this pass changed applied. */
+function pinOf(state: State, to: Side, key: string) {
+  const pending = state.pending.pins[to].get(PIN + key);
+  return pending === null ? undefined : (pending ?? state.rejected[to][PIN + key]);
+}
+const pinStands = (state: State, to: Side, key: string, values: Values) => {
+  const pin = pinOf(state, to, key);
+  return (
+    !!pin &&
+    pin.sourceHash === hash(values[otherSide(to)]) &&
+    pin.targetHash === hash(values[to])
+  );
+};
+/** The winner a guard hold pinned, while both values stand; a pin whose values moved goes. */
+function pinnedWinner(state: State, key: string, values: Values) {
+  let winner: Side | null = null;
+  for (const to of SIDES) {
+    if (!pinOf(state, to, key)) continue;
+    if (pinStands(state, to, key, values)) winner = otherSide(to);
+    else state.pending.pins[to].set(PIN + key, null);
+  }
+  return winner;
+}
+const tagValues = (live: Record<Side, LiveProduct>, tag: string): Values => ({
+  A: live.A.tags.includes(tag),
+  B: live.B.tags.includes(tag),
+});
+const pinnedTags = (state: State, side: Side) =>
+  Object.keys(state.rejected[side])
+    .filter((key) => key.startsWith(`${PIN}tag:`))
+    .map((key) => key.slice(`${PIN}tag:`.length));
 
 /** The decisions for every field and tag (5.4 Decision and the tag row). */
 function plan(state: State) {
@@ -747,27 +892,43 @@ function plan(state: State) {
     B: { to: "B", from: "A", fields: {}, overwrites: [], tagsAdd: [], tagsRemove: [] },
   };
   const choice = ctx.payload.choice;
-  // Undo (section 11): the held side loses, as the manual link takes its bases (5.1).
+  // Undo (section 11): the held side loses, as the manual link takes its bases (5.1),
+  // for exactly what its hold left unwritten (the pins on the other side), and only
+  // while both values still stand: an edit made after the click is a change of its own.
+  // The pin goes in the same fenced transaction as the bases, so it applies once.
   if (choice?.action === "UNDO") {
     const held = choice.side,
       winner = otherSide(held);
-    for (const field of KIND_FIELDS[choice.kind] ?? [])
-      if (!sameValue(field, live.A.fields[field], live.B.fields[field])) {
-        state.pending.base[held][field] = live[held].fields[field];
-        state.pending.base[winner][field] = live[held].fields[field];
-      }
+    for (const field of KIND_FIELDS[choice.kind] ?? []) {
+      const values = { A: live.A.fields[field], B: live.B.fields[field] };
+      if (!pinStands(state, winner, field, values)) continue;
+      state.pending.base[held][field] = live[held].fields[field];
+      state.pending.base[winner][field] = live[held].fields[field];
+      state.pending.pins[winner].set(PIN + field, null);
+      state.undoApplied = true;
+    }
     if (choice.kind === "CHANGED_FIELDS")
-      for (const tag of new Set([...currentTagBase(state), ...live[held].tags]))
+      for (const tag of pinnedTags(state, winner)) {
+        const values = tagValues(live, tag);
+        if (!pinStands(state, winner, `tag:${tag}`, values)) continue;
         state.pending.tags.set(tag, live[held].tags.includes(tag));
+        state.pending.pins[winner].set(`${PIN}tag:${tag}`, null);
+        state.undoApplied = true;
+      }
   }
+  for (const side of SIDES)
+    for (const tag of pinnedTags(state, side))
+      pinnedWinner(state, `tag:${tag}`, tagValues(live, tag));
   for (const field of PRODUCT_FIELD_NAMES) {
     const base = { A: currentBase(state, "A"), B: currentBase(state, "B") };
+    const values = { A: live.A.fields[field], B: live.B.fields[field] };
     const decision = decideField({
       field,
       base: { A: base.A[field] ?? null, B: base.B[field] ?? null },
-      live: { A: live.A.fields[field], B: live.B.fields[field] },
+      live: values,
       updatedAt: { A: live.A.updatedAt, B: live.B.updatedAt },
       originSide: origin,
+      pinned: pinnedWinner(state, field, values),
     });
     if (decision.kind === "same-edit") {
       state.pending.base.A[field] = live.A.fields[field];
@@ -779,15 +940,19 @@ function plan(state: State) {
       state.leftWaiting = true;
       continue;
     }
-    if (
-      stillRejected(state, decision.to, field, {
-        A: live.A.fields[field],
-        B: live.B.fields[field],
-      })
-    )
+    if (stillRejected(state, field, values)) continue;
+    // Removing a category is not documented for productUpdate: never sent until T8
+    // settles it, and recorded as a value that could not be written, so it is not
+    // decided again and shows in Needs a look.
+    if (field === "categoryId" && decision.value === null) {
+      state.pending.rejectAdd.push({
+        to: decision.to,
+        field,
+        values,
+        message: CATEGORY_REMOVAL,
+      });
       continue;
-    // Removing a category is not documented for productUpdate: never sent, left different.
-    if (field === "categoryId" && decision.value === null) continue;
+    }
     const target = planned[decision.to];
     target.fields[field] = decision.value;
     if (decision.overwrite)
@@ -796,6 +961,7 @@ function plan(state: State) {
         winner: decision.overwrite.winner,
         tie: decision.overwrite.tie,
         times: decision.overwrite.times,
+        ...(decision.overwrite.pinned ? { pinned: true } : {}),
       });
   }
   const tags = mergeTags(currentTagBase(state), {
@@ -813,27 +979,37 @@ function plan(state: State) {
       continue;
     }
     const keep = (tag: string) =>
-      !stillRejected(state, to, `tag:${tag}`, {
-        [from]: live[from].tags.includes(tag),
-        [to]: live[to].tags.includes(tag),
-      } as Record<Side, unknown>);
+      !stillRejected(state, `tag:${tag}`, tagValues(live, tag));
     planned[to].tagsAdd = tags.add[to].filter(keep);
     planned[to].tagsRemove = tags.remove[to].filter(keep);
   }
   return planned;
 }
 
-type Mutation =
+type Mutation = (
   | { kind: "fields"; fields: Partial<ProductFields>; overwrites: Planned["overwrites"] }
   | { kind: "tagsAdd"; tags: string[] }
-  | { kind: "tagsRemove"; tags: string[] };
+  | { kind: "tagsRemove"; tags: string[] }
+) & {
+  /** A part of a refused multi-field write: the intent it was split from (5.4). */
+  from?: string;
+};
 
 /** The guard units a mutation needs (section 11), by the side whose change it carries. */
 function reservationsFor(state: State, to: Side, mutation: Mutation) {
+  // A part of a split write: the write it was split from reserved its units once.
+  if (mutation.from) return [];
   const from = otherSide(to);
   const list: Reservation[] = [];
-  if (!state.reserved.has(holdKey("CHANGED_FIELDS", from)))
-    list.push({ kind: "CHANGED_FIELDS", side: from, units: 1 });
+  const changed = holdKey("CHANGED_FIELDS", from);
+  // Products with changed fields: a link counts once per window, however often it is
+  // edited, and a link counted already still waits while the kind is held.
+  if (!state.reserved.has(changed))
+    list.push({
+      kind: "CHANGED_FIELDS",
+      side: from,
+      units: state.counted.has(changed) ? 0 : 1,
+    });
   if (mutation.kind === "fields") {
     const status = mutation.fields.status;
     if (
@@ -850,9 +1026,17 @@ function reservationsFor(state: State, to: Side, mutation: Mutation) {
       });
   }
   const choice = state.ctx.payload.choice;
-  // Undo writes the held kind back as the owner chose: it reserves nothing for it.
+  // Undo writes the held kind back into the held store as the owner chose: it reserves
+  // nothing for that. A change from the held store still counts, as does any write
+  // of a pass whose Undo found nothing it held still standing.
   return list.filter(
-    (item) => !(choice?.action === "UNDO" && item.kind === choice.kind),
+    (item) =>
+      !(
+        choice?.action === "UNDO" &&
+        state.undoApplied &&
+        item.kind === choice.kind &&
+        item.side === otherSide(choice.side)
+      ),
   );
 }
 
@@ -870,18 +1054,31 @@ function withoutRefused(state: State, to: Side, mutation: Mutation): Mutation | 
     overwrites = [];
   }
   overwrites = overwrites.filter((item) => fields[item.field] !== undefined);
-  return Object.keys(fields).length ? { kind: "fields", fields, overwrites } : null;
+  return Object.keys(fields).length ? { ...mutation, fields, overwrites } : null;
+}
+
+/** The fields or tags of a mutation that a guard refusal dropped, as `rejected` keys. */
+function droppedKeys(mutation: Mutation, kept: Mutation | null) {
+  if (mutation.kind === "fields")
+    return Object.keys(mutation.fields).filter(
+      (field) => !(kept?.kind === "fields" && field in kept.fields),
+    );
+  return kept ? [] : mutation.tags.map((tag) => `tag:${tag}`);
 }
 
 type Step1 =
   | { go: true; intent: WriteIntent; mutation: Mutation }
-  | { go: false; reason: "WOULD_WRITE" | "OWNER_INACTIVE" | "LOOP" | "HELD" };
+  | {
+      go: false;
+      reason: "WOULD_WRITE" | "OWNER_INACTIVE" | "LOOP" | "HELD" | "LEASE_LOST";
+    };
 
 /**
- * Every mutation, step 1 (5.4): one short transaction re-checks the fence, the link,
- * writing mode for the job's trigger (which covers pause and OBSERVING), the switches,
- * the owner who turned the pair on, the loop stop and the guard; then inserts the intent
- * and, with it, the overwrite rows, so a lost response cannot lose the log.
+ * Every mutation, step 1 (5.4): one short transaction re-checks the job's lease, the
+ * fence, the link, writing mode for the job's trigger (which covers pause and
+ * OBSERVING), the switches, the owner who turned the pair on, the loop stop and the
+ * guard; then inserts the intent and, with it, the overwrite rows, so a lost response
+ * cannot lose the log.
  */
 async function stepOne(
   state: State,
@@ -893,6 +1090,12 @@ async function stepOne(
     const now = await databaseNow(tx);
     const automation = await lockAutomation(tx, ctx.automation.id);
     ctx.automation = automation;
+    // A worker whose lease lapsed, or was taken over, changes and sends nothing.
+    const lease = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "SyncJob"
+      WHERE id = ${ctx.job.id} AND status = 'RUNNING' AND "leaseOwner" = ${ctx.workerId}
+        AND "leaseUntil" > ${now}::timestamp
+      FOR UPDATE`;
+    if (!lease.length) return { go: false, reason: "LEASE_LOST" } as const;
     const mode = jobMode(automation, writeGates(), {
       trigger: ctx.trigger,
       writes: true,
@@ -972,6 +1175,23 @@ async function stepOne(
       });
       return { go: false, reason: "LOOP" } as const;
     }
+    const from = otherSide(to);
+    const changed = holdKey("CHANGED_FIELDS", from);
+    if (!state.reserved.has(changed) && !state.counted.has(changed)) {
+      // An intent of this link into this store inside the window: it is counted already.
+      const [window] = guardWindows("CHANGED_FIELDS", { links: 0 });
+      const counted = await tx.writeIntent.count({
+        where: {
+          productMappingId: ctx.link.id,
+          side: to,
+          kind: "FIELDS",
+          startedAt: {
+            gte: bucketStart(new Date(now.getTime() - window.windowMs)),
+          },
+        },
+      });
+      if (counted) state.counted.add(changed);
+    }
     const refused = await reserveGuard(
       tx,
       {
@@ -983,12 +1203,31 @@ async function stepOne(
       now,
     );
     for (const key of refused) state.refused.add(key);
-    state.reserved.add(holdKey("CHANGED_FIELDS", otherSide(to)));
+    state.reserved.add(changed);
     const kept = withoutRefused(state, to, mutation);
     if (refused.size) state.leftWaiting = true;
-    if (!kept) return { go: false, reason: "HELD" } as const;
-    const from = otherSide(to);
     const live = { A: state.reads.A!, B: state.reads.B! };
+    // What the hold leaves unwritten is pinned with both values: the app's own writes
+    // to this store meanwhile cannot turn the decision around, and Undo finds exactly
+    // what was held.
+    const held = droppedKeys(mutation, kept);
+    for (const key of held) {
+      const tag = key.startsWith("tag:") ? key.slice(4) : null;
+      const values = tag
+        ? tagValues(live, tag)
+        : {
+            A: live.A.fields[key as ProductField],
+            B: live.B.fields[key as ProductField],
+          };
+      state.pending.pins[to].set(PIN + key, {
+        ...entryFor(values, to, now),
+        kind: [...state.refused]
+          .filter((item) => item.endsWith(`:${from}`))
+          .join(","),
+      });
+    }
+    if (held.length) await savePending(tx, state, now);
+    if (!kept) return { go: false, reason: "HELD" } as const;
     const base = currentBase(state, to);
     const sent: IntentSent =
       kept.kind === "fields"
@@ -1022,10 +1261,58 @@ async function stepOne(
         jobId: ctx.job.id,
       },
     });
-    if (kept.kind === "fields" && !passSabotage.overwriteLogAfterWrite)
-      await logOverwrites(tx, state, intent.id, kept.overwrites, now, null);
+    if (kept.kind === "fields" && !passSabotage.overwriteLogAfterWrite) {
+      // A part of a split write takes over the rows its refused write logged.
+      const adopted = kept.from
+        ? await adoptOverwrites(tx, ctx, kept.from, intent.id, kept.overwrites)
+        : new Set<string>();
+      await logOverwrites(
+        tx,
+        state,
+        intent.id,
+        kept.overwrites.filter((item) => !adopted.has(item.field)),
+        now,
+        null,
+      );
+    }
     return { go: true, intent, mutation: kept } as const;
   });
+}
+
+/** Moves a refused write's AUTO_OVERWRITE rows to the part that carries each field. */
+async function adoptOverwrites(
+  tx: Tx,
+  ctx: Context,
+  from: string,
+  intentId: string,
+  overwrites: Planned["overwrites"],
+) {
+  const adopted = new Set<string>();
+  for (const item of overwrites) {
+    const rows = await tx.syncConflict.findMany({
+      where: {
+        workspaceId: ctx.link.workspaceId,
+        code: "AUTO_OVERWRITE",
+        resourceId: ctx.link.id,
+        field: item.field,
+        details: { path: ["intentId"], equals: from },
+      },
+    });
+    for (const row of rows) {
+      await tx.syncConflict.update({
+        where: { id: row.id },
+        data: {
+          details: {
+            ...(row.details as Record<string, unknown>),
+            intentId,
+            landed: null,
+          } as Prisma.InputJsonObject,
+        },
+      });
+      adopted.add(item.field);
+    }
+  }
+  return adopted;
 }
 
 /** AUTO_OVERWRITE rows: RESOLVED at insert, both values, both times, the winner. */
@@ -1060,6 +1347,7 @@ async function logOverwrites(
           clock: "APPROXIMATE",
           winner: item.winner,
           tie: item.tie,
+          ...(item.pinned ? { pinned: true } : {}),
           link: ctx.link.id,
           variant: null,
           intentId,
@@ -1067,24 +1355,6 @@ async function logOverwrites(
         }),
       },
     });
-}
-
-/** The ProductUpdateInput for these fields: only what changed, handle with a redirect. */
-function productInput(gid: string, fields: Partial<ProductFields>) {
-  const input: Record<string, unknown> = { id: gid };
-  for (const [name, value] of Object.entries(fields)) {
-    const field = name as ProductField;
-    if (field === "seoTitle" || field === "seoDescription") {
-      const seo = (input.seo ?? {}) as Record<string, unknown>;
-      seo[field === "seoTitle" ? "title" : "description"] = value ?? "";
-      input.seo = seo;
-    } else if (field === "categoryId") input.category = value;
-    else if (field === "handle") {
-      input.handle = value;
-      input.redirectNewHandle = true;
-    } else input[field] = value;
-  }
-  return input;
 }
 
 type Sent =
@@ -1106,7 +1376,13 @@ async function send(state: State, to: Side, mutation: Mutation): Promise<Sent> {
     const body = await shopifyRequest<{ productUpdate: Answer }>(
       shop,
       PRODUCT_FIELDS_MUTATION,
-      { product: productInput(ctx.gids[to], mutation.fields) },
+      {
+        product: productUpdateInput(
+          ctx.gids[to],
+          mutation.fields,
+          state.reads[to]!.fields,
+        ),
+      },
       options,
     );
     answer = body.productUpdate;
@@ -1154,6 +1430,14 @@ async function stepThree(
     const reread = await readProductCore(shopOfSide(ctx.pair, to), ctx.gids[to]);
     if (reread) written = reread.fields;
   }
+  // A decision carried out needs its pin no more.
+  const landed =
+    mutation.kind === "fields"
+      ? Object.keys(mutation.fields)
+      : mutation.tags.map((tag) => `tag:${tag}`);
+  for (const key of landed)
+    for (const side of SIDES)
+      if (pinOf(state, side, key)) state.pending.pins[side].set(PIN + key, null);
   await prisma.$transaction(async (tx) => {
     const now = await databaseNow(tx);
     if (mutation.kind === "fields") {
@@ -1253,14 +1537,21 @@ async function refused(
     if (error instanceof ShopMismatch) return stopSide(state, to, error);
     throw error;
   }
+  // Each part carries the refused intent: it takes over that intent's overwrite rows and
+  // reserves no guard unit again.
   const parts: Mutation[] =
     mutation.kind === "fields"
       ? Object.keys(mutation.fields).map((name) => ({
           kind: "fields",
           fields: { [name]: mutation.fields[name as ProductField] },
           overwrites: mutation.overwrites.filter((item) => item.field === name),
+          from: intent.id,
         }))
-      : mutation.tags.map((tag) => ({ kind: mutation.kind, tags: [tag] }));
+      : mutation.tags.map((tag) => ({
+          kind: mutation.kind,
+          tags: [tag],
+          from: intent.id,
+        }));
   const single = parts.length === 1;
   const live = { A: state.reads.A!, B: state.reads.B! };
   const from = otherSide(to);
@@ -1320,6 +1611,8 @@ async function refused(
   if (isGone) return gone(state, to);
   if (single || split) return "ok";
   for (const part of parts) {
+    // Up to 9 parts of up to 25 s each, against a 120 s lease: renewed before each.
+    await state.renew();
     const result = await mutate(state, to, part, true);
     if (result !== "ok") return result;
   }
@@ -1344,26 +1637,32 @@ async function mutate(
       throw error;
     }
   };
+  // Without writing mode, every mutation the pass would send is recorded, none is sent,
+  // and the pass stops before its last transaction (runPass).
+  const would = () =>
+    state.wouldWrite.push({
+      side: to,
+      ...(mutation.kind === "fields"
+        ? { fields: mutation.fields }
+        : { [mutation.kind]: mutation.tags }),
+    });
+  if (state.wouldWrite.length) {
+    would();
+    return "ok";
+  }
   const early = passSabotage.sendBeforeIntent
     ? await sendOrRetry(mutation)
     : undefined;
+  await passHooks.effect?.("before-intent");
   const one = await stepOne(state, to, mutation);
   if (!one.go) {
     if (one.reason === "WOULD_WRITE" || one.reason === "OWNER_INACTIVE") {
-      await stopBeforeWrite(
-        ctx.job,
-        ctx.workerId,
-        json({
-          side: to,
-          reason: one.reason,
-          ...(mutation.kind === "fields"
-            ? { fields: mutation.fields }
-            : { [mutation.kind]: mutation.tags }),
-        }) as Prisma.InputJsonObject,
-        ctx.versionTag,
-      );
-      return STOPPED;
+      state.wouldReason = one.reason;
+      would();
+      return "ok";
     }
+    // The job is no longer this worker's: whoever holds it runs the pass again.
+    if (one.reason === "LEASE_LOST") return STOPPED;
     if (one.reason === "LOOP") return endWith(ctx, "LOOP_SUSPECTED", {});
     return "ok";
   }
@@ -1391,7 +1690,9 @@ async function finish(state: State) {
       await tx.linkSide.update({
         where: { id: ctx.rows[side].id },
         data: {
-          lastReadUpdatedAt: wrote && wrote > seen ? wrote : seen,
+          // Only from a read: a write's updatedAt can cover a person's concurrent edit
+          // to other fields, which the changed sweep must still find.
+          lastReadUpdatedAt: seen,
           // A stale read accepted after its tries: the two times must not cause
           // the same retries on every later pass.
           ...(state.staleAccepted.includes(side) && !wrote
@@ -1425,6 +1726,10 @@ async function runPass(
     leftWaiting: false,
     lastWrite: {},
     staleAccepted: [],
+    renew,
+    counted: new Set(),
+    undoApplied: false,
+    wouldWrite: [],
   };
   try {
     const intents = await prisma.writeIntent.findMany({
@@ -1484,6 +1789,18 @@ async function runPass(
         });
         if (link?.state !== "ACTIVE") return;
       }
+    }
+    if (state.wouldWrite.length) {
+      await stopBeforeWrite(
+        ctx.job,
+        ctx.workerId,
+        json({
+          reason: state.wouldReason,
+          mutations: state.wouldWrite,
+        }) as Prisma.InputJsonObject,
+        ctx.versionTag,
+      );
+      return STOPPED;
     }
     await finish(state);
   } catch (error) {

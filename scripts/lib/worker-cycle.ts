@@ -13,6 +13,29 @@ type MaintenanceTask = {
   run: () => Promise<unknown>;
 };
 
+/**
+ * One turn of the worker's stock loop: the stock lane, then the product scheduler. The
+ * scheduler's failure is its own: logged, and the stock lane runs on at its own pace.
+ * The stock lane's failure still propagates to the loop's recovery backoff.
+ */
+export async function stockLoopStep({
+  runStock,
+  runScheduler,
+  onSchedulerFailure,
+}: {
+  runStock: () => Promise<{ sleepMs: number }>;
+  runScheduler: () => Promise<unknown>;
+  onSchedulerFailure: () => void;
+}) {
+  const { sleepMs } = await runStock();
+  try {
+    await runScheduler();
+  } catch {
+    onSchedulerFailure();
+  }
+  return sleepMs;
+}
+
 /** Optional housekeeping failures must not prevent durable jobs from running. */
 export function createWorkerCycle<T>({
   maintenance,

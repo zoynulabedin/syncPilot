@@ -6,6 +6,10 @@
  * function for one shop, so the write gates and the shop's own token still apply.
  */
 import {
+  productUpdateInput,
+  type ProductFields,
+} from "../../app/domain/product-merge";
+import {
   PRODUCT_CORE_QUERY,
   PRODUCT_FIELDS_MUTATION,
   TAGS_ADD_MUTATION,
@@ -38,39 +42,92 @@ export type RoundTrip = {
   /** The response showed the stored form: a base may be taken from it (T8's question). */
   responseIsStored: boolean;
   errors: string[];
+  /**
+   * The SEO sub-field the write left alone, before and after. `required`: the input is
+   * the one a pass sends, which relies on it surviving.
+   */
+  untouched?: {
+    field: string;
+    before: unknown;
+    after: unknown;
+    survived: boolean;
+    required: boolean;
+  };
 };
+
+const seoTitleOf = (n: Node | null | undefined) => n?.seo?.title ?? null;
+const seoDescriptionOf = (n: Node | null | undefined) =>
+  n?.seo?.description ?? null;
 
 /**
  * T8, product fields: descriptionHtml, tags, handle and SEO sent through the passes'
- * own mutations, and whether each response shows the form Shopify stored. Also what
- * an empty SEO value and a null category do, which the 2026-10 docs do not say.
+ * own mutations, and whether each response shows the form Shopify stored. SEO goes as a
+ * pass sends it (productUpdateInput: both sub-fields, the untouched one with its own
+ * value), and the untouched one must survive; one sub-field sent alone shows what
+ * SEOInput does with the other. Also what an empty SEO value and clearing a category
+ * set just before do, which the 2026-10 docs do not say.
  */
 export async function caseT8(request: Request, productId: string) {
   const stamp = Date.now().toString(36);
-  const cases: [string, Record<string, unknown>, (node: Node | null | undefined) => unknown][] = [
-    ["descriptionHtml", { descriptionHtml: `  <p>T8 ${stamp}</p>\n` }, (n) => n?.descriptionHtml],
-    ["handle", { handle: `spm-t8-${stamp}`, redirectNewHandle: true }, (n) => n?.handle],
-    ["seoTitle", { seo: { title: `T8 ${stamp}` } }, (n) => n?.seo?.title ?? null],
-    ["seoTitle cleared", { seo: { title: "" } }, (n) => n?.seo?.title ?? null],
-    ["seoDescription", { seo: { description: `T8 ${stamp}` } }, (n) => n?.seo?.description ?? null],
-    ["category cleared", { category: null }, (n) => n?.category?.id ?? null],
+  type Input = (now: Node | null) => Record<string, unknown>;
+  const plain =
+    (input: Record<string, unknown>): Input =>
+    () => ({ id: productId, ...input });
+  // The input a pass builds for these fields, from the product as read just before.
+  const asPass =
+    (fields: Partial<ProductFields>): Input =>
+    (now) =>
+      productUpdateInput(productId, fields, {
+        seoTitle: seoTitleOf(now),
+        seoDescription: seoDescriptionOf(now),
+      });
+  const cases: {
+    field: string;
+    input: Input;
+    pick: (node: Node | null | undefined) => unknown;
+    untouched?: [string, (node: Node | null | undefined) => unknown, boolean];
+  }[] = [
+    { field: "descriptionHtml", input: plain({ descriptionHtml: `  <p>T8 ${stamp}</p>\n` }), pick: (n) => n?.descriptionHtml },
+    { field: "handle", input: plain({ handle: `spm-t8-${stamp}`, redirectNewHandle: true }), pick: (n) => n?.handle },
+    { field: "seoDescription", input: asPass({ seoDescription: `T8 ${stamp}` }), pick: seoDescriptionOf, untouched: ["seoTitle", seoTitleOf, true] },
+    { field: "seoTitle", input: asPass({ seoTitle: `T8 ${stamp}` }), pick: seoTitleOf, untouched: ["seoDescription", seoDescriptionOf, true] },
+    { field: "seoTitle cleared", input: asPass({ seoTitle: null }), pick: seoTitleOf, untouched: ["seoDescription", seoDescriptionOf, true] },
+    { field: "seoTitle alone", input: plain({ seo: { title: `T8 alone ${stamp}` } }), pick: seoTitleOf, untouched: ["seoDescription", seoDescriptionOf, false] },
+    { field: "category set", input: plain({ category: "gid://shopify/TaxonomyCategory/aa" }), pick: (n) => n?.category?.id ?? null },
+    { field: "category cleared", input: plain({ category: null }), pick: (n) => n?.category?.id ?? null },
   ];
   const trips: RoundTrip[] = [];
-  for (const [field, input, pick] of cases) {
+  for (const { field, input, pick, untouched } of cases) {
+    const before = await read(request, productId);
+    const product = input(before ?? null);
     const { productUpdate } = await request<{ productUpdate: Answer }>(
       PRODUCT_FIELDS_MUTATION,
-      { product: { id: productId, ...input } },
+      { product },
     );
     const stored = await read(request, productId);
     const response = pick(productUpdate.product);
     trips.push({
       field,
-      sent: Object.values(input)[0],
+      sent: Object.entries(product).find(([key]) => key !== "id")?.[1],
       response,
       stored: pick(stored),
       responseIsStored:
         JSON.stringify(response) === JSON.stringify(pick(stored)),
       errors: (productUpdate.userErrors ?? []).map((e) => e.message),
+      ...(untouched
+        ? {
+            untouched: {
+              field: untouched[0],
+              before: untouched[1](before),
+              after: untouched[1](stored),
+              // SEO: null equals empty (5.4 Base).
+              survived:
+                (untouched[1](before) || null) ===
+                (untouched[1](stored) || null),
+              required: untouched[2],
+            },
+          }
+        : {}),
     });
   }
   const tags = [`T8 Tag ${stamp}`, `t8 tag ${stamp}`];

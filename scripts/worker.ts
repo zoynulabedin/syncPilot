@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createWorkerCycle } from "./lib/worker-cycle";
+import { createWorkerCycle, stockLoopStep } from "./lib/worker-cycle";
 import prisma from "../app/db.server";
 import { logger } from "../app/services/logger.server";
 import {
@@ -181,9 +181,17 @@ try {
     while (!stopping) {
       try {
         await recover();
-        const { sleepMs } = await runStockOnce(workerId);
         // The scheduler (package 3): due dirty rows become passes, sweeps on cadence.
-        await runProductSchedulerOnce();
+        // Its failure never pauses the stock lane.
+        const sleepMs = await stockLoopStep({
+          runStock: () => runStockOnce(workerId),
+          runScheduler: () => runProductSchedulerOnce(),
+          onSchedulerFailure: () =>
+            logger.error(
+              { workerId, code: "PRODUCT_SCHEDULER_FAILED" },
+              "Product scheduler failed; the stock lane continues",
+            ),
+        });
         if (sleepMs) await pause(sleepMs);
       } catch {
         dependencyUnavailable();

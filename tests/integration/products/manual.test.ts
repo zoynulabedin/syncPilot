@@ -1,12 +1,13 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import prisma from "../../../app/db.server";
 import { databaseNow } from "../../../app/services/database-clock.server";
+import { syncNow as pressSyncNow } from "../../../app/services/pair-controls.server";
 import {
   productManualWork,
   resumeProduct,
-  startProductSyncNow,
   syncThisProduct,
 } from "../../../app/services/product-actions.server";
+import { closeManualWindows } from "../../../app/services/stock-lane.server";
 import { useSimulatedClock } from "../simulated-clock";
 import { mappedLocation, syncingPair, type Pair } from "../two-way-fixtures";
 import { fake, type FakeProduct } from "./fake-products";
@@ -80,24 +81,14 @@ async function keyFor(
 const key = (id: string) =>
   prisma.stockKey.findUniqueOrThrow({ where: { id }, include: { sides: true } });
 
-/** Opens the pair's Sync now window as the stock half of Sync now does, then the product half. */
+const automationOf = (f: Pair) =>
+  prisma.pairAutomation.findUniqueOrThrow({ where: { id: f.automation!.id } });
+
+/** Sync now as the owner presses it, through the pair's own control; returns its start. */
 async function syncNow(f: Pair) {
-  return prisma.$transaction(async (tx) => {
-    const now = await databaseNow(tx);
-    const automation = await tx.pairAutomation.update({
-      where: { id: f.automation!.id },
-      data: {
-        manualUntil: new Date(now.getTime() + 6 * 3_600_000),
-        lastManual: { startedAt: now.toISOString() },
-      },
-    });
-    await startProductSyncNow(
-      tx,
-      { automation, pair: f.pair, ownerAt: now },
-      now,
-    );
-    return now;
-  });
+  await pressSyncNow(owner(f));
+  const manual = (await automationOf(f)).lastManual as { startedAt: string };
+  return new Date(manual.startedAt);
 }
 
 describe.skipIf(!process.env.TEST_DATABASE_URL)(
@@ -235,6 +226,40 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
           since: started,
         }),
       ).toEqual({ waiting: 0, changed: 1, failed: 0 });
+      // The window closes once the product half is done, and says what it did.
+      await closeManualWindows({ workspaceIds: [f.workspaceId] });
+      const closed = await automationOf(f);
+      expect(closed.lastManual).toMatchObject({
+        changed: 1,
+        failed: 0,
+        waiting: 0,
+      });
+      expect(
+        (closed.lastManual as { finishedAt: string | null }).finishedAt,
+      ).not.toBeNull();
+      expect(closed.manualUntil!.getTime()).toBeLessThanOrEqual(
+        (await databaseNow()).getTime(),
+      );
+    });
+
+    it("Sync now's window stays open while the product half still has work, then closes", async () => {
+      const f = await productPair();
+      const { a, b } = await twins(f);
+      await fake.edit(f.a, a.id, { title: "Found by the sweep" }, false);
+      await syncNow(f);
+      // The sweeps are queued but have not run: the window waits for them.
+      await closeManualWindows({ workspaceIds: [f.workspaceId] });
+      expect((await automationOf(f)).lastManual).toMatchObject({
+        finishedAt: null,
+        waiting: null,
+      });
+      await settle(clock);
+      await closeManualWindows({ workspaceIds: [f.workspaceId] });
+      expect(fake.get(f.b, b.id)!.title).toBe("Found by the sweep");
+      expect((await automationOf(f)).lastManual).toMatchObject({
+        changed: 1,
+        waiting: 0,
+      });
     });
 
     for (const reason of ["OWNER", "SCOPE"])
