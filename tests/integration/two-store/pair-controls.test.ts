@@ -655,9 +655,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         // The stock log ages past its 90 days; the purge restates agreed in a CHECKPOINT.
         await clock.advance(100 * 24 * HOUR);
         const later = await databaseNow();
-        await prisma.$transaction((tx) =>
-          cleanStockHistory(tx, w.f.workspaceId, 0, later, 1000),
-        );
+        await cleanStockHistory(w.f.workspaceId, 0, later, 1000);
         expect(await w.events("CHECKPOINT")).toHaveLength(1);
         expect(await w.events("OBSERVED_ORDER")).toHaveLength(0);
         expect(await checkIntegrity(w.f.pair.id)).toEqual([]);

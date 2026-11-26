@@ -77,15 +77,8 @@ export const PRODUCT_EXISTS_QUERY = `#graphql
   }
 `;
 
-/** Products changed since a time, newest last; shared with the stock changed sweep (4.6). */
-export const CHANGED_PRODUCTS_QUERY = `#graphql
-  query SyncPilotChangedProducts($after: String, $query: String!) {
-    products(first: 100, after: $after, query: $query, sortKey: UPDATED_AT) {
-      nodes { id handle status updatedAt }
-      pageInfo { hasNextPage endCursor }
-    }
-  }
-`;
+/** Products changed since a time, newest last; one document shared with the stock changed sweep (4.6). */
+export { CHANGED_PRODUCTS_QUERY } from "./sync-operations";
 
 /** The whole store, 250 ids a call, with its exact product count for the wiped-store check. */
 export const PRODUCT_SWEEP_PAGE_QUERY = `#graphql
