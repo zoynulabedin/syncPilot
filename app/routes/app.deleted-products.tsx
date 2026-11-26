@@ -265,24 +265,38 @@ export default function DeletedProducts() {
               <tr key={row.linkId}>
                 <td>
                   {row.title ?? "Untitled product"}
-                  {row.edited && (
+                  {(row.edited || row.editedAt) && !row.stray && (
                     <div className="sp-muted">
-                      Edited in {row.survivorShop} after it was deleted:{" "}
-                      {edited(row.edited)}
+                      Edited in {row.survivorShop} after it was deleted in{" "}
+                      {row.deletedFromShop}
+                      {row.edited && <>: {edited(row.edited)}</>}
+                      {row.editedAt && (
+                        <>
+                          {" "}
+                          (<Time value={row.editedAt} />)
+                        </>
+                      )}
+                      . Keep it?
                     </div>
                   )}
                   {row.lastError && (
                     <div className="sp-muted">{row.lastError}</div>
                   )}
                 </td>
-                <td>{row.deletedFromShop}</td>
+                <td>
+                  {row.stray ? (
+                    <span className="sp-muted">{row.note}</span>
+                  ) : (
+                    row.deletedFromShop
+                  )}
+                </td>
                 <td>{row.survivorShop}</td>
                 <td>
                   {row.state === "DELETE_HELD" ? (
                     <Status value="DELETE_HELD" />
                   ) : row.state === "DELETING" ? (
                     <Status value="DELETING" />
-                  ) : row.waitsForDeleteNow ? (
+                  ) : row.waitsForDeleteNow && !row.stray ? (
                     "Waits for Delete now"
                   ) : (
                     <Time value={row.dueAt} />
@@ -291,12 +305,14 @@ export default function DeletedProducts() {
                 <td>
                   {row.state !== "DELETING" && (
                     <div className="sp-actions">
-                      <InlineAction
-                        intent="keep"
-                        id={row.linkId}
-                        label="Keep it"
-                        disabled={!canManage}
-                      />
+                      {!row.stray && (
+                        <InlineAction
+                          intent="keep"
+                          id={row.linkId}
+                          label="Keep it"
+                          disabled={!canManage}
+                        />
+                      )}
                       {row.state === "DELETE_HELD" && (
                         <InlineAction
                           intent="deleteNow"

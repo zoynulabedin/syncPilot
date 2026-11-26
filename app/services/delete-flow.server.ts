@@ -278,17 +278,20 @@ export async function deleteSeen(
     },
   });
   // Deletes reserve when first seen (section 11); over the limit the kind holds for this
-  // side, and stage 3 then waits for the owner's choice.
-  const refused = await reserveGuard(
-    tx,
-    {
-      automation,
-      pair,
-      reservations: [{ kind: "PRODUCT_DELETES", side, units: 1 }],
-      linkId: link.id,
-    },
-    now,
-  );
+  // side, and stage 3 then waits for the owner's choice. A stray is no delete yet: its
+  // origin may well exist, so it reserves before the write instead (stepOne).
+  const refused = input.stray
+    ? new Set<string>()
+    : await reserveGuard(
+        tx,
+        {
+          automation,
+          pair,
+          reservations: [{ kind: "PRODUCT_DELETES", side, units: 1 }],
+          linkId: link.id,
+        },
+        now,
+      );
   await queueJob(tx, {
     idempotencyKey: jobKeys.delete(link.id, dueAt),
     workspaceId: link.workspaceId,
@@ -679,6 +682,8 @@ async function readTwin(ctx: Ctx): Promise<TwinCopy | null | typeof STOPPED> {
   for (const variant of variants ?? []) {
     const item = variant.inventoryItem?.id;
     if (!item) continue;
+    // One read per variant, up to 250 of them, against a 120 s lease: renewed before each.
+    await ctx.renew();
     const nodes = await allPages<LevelNode>(async (after) => {
       const body = await shopifyRequest<{
         inventoryItem: { inventoryLevels: Page<LevelNode> } | null;
@@ -692,6 +697,7 @@ async function readTwin(ctx: Ctx): Promise<TwinCopy | null | typeof STOPPED> {
     }, "inventory levels");
     levels.push({ item, levels: nodes ?? [] });
   }
+  await ctx.renew();
   const published = await shopifyRequest<{
     product: {
       resourcePublicationsV2?: {
@@ -744,6 +750,11 @@ function lastCopyOf(ctx: Ctx, twin: TwinCopy, stray: boolean, now: Date) {
     fields: twin.core.fields,
     tags: twin.core.tags,
     variants: twin.variants.map((v) => ({
+      // The whole node as read: taxable, inventoryPolicy, position and the rest. The
+      // keys below normalise what the page shows, and `item` keeps the inventory item's
+      // fields (requiresShipping, unitCost, country of origin, HS code, weight).
+      ...v,
+      item: v.inventoryItem ?? null,
       id: v.id,
       title: v.title ?? null,
       sku: v.sku ?? null,
@@ -916,6 +927,34 @@ async function stepOne(ctx: Ctx): Promise<StepOne> {
       objectOf(archive.lastCopy).source !== "LIVE"
     )
       return "STATE_CHANGED";
+    // A stray reserved nothing when taken; now that its origin is proven gone it is a
+    // delete, and reserves before the write as section 11's other kinds do: once per job,
+    // and not for Delete now, which reserved already.
+    if (
+      objectOf(archive.lastCopy).stray === true &&
+      !ctx.payload.deleteNow &&
+      !(await tx.writeIntent.count({
+        where: {
+          productMappingId: ctx.link.id,
+          kind: "DELETE",
+          jobId: ctx.job.id,
+        },
+      }))
+    ) {
+      const refused = await reserveGuard(
+        tx,
+        {
+          automation,
+          pair: ctx.pair,
+          reservations: [
+            { kind: "PRODUCT_DELETES", side: ctx.deleted, units: 1 },
+          ],
+          linkId: ctx.link.id,
+        },
+        now,
+      );
+      if (refused.size) return "GUARD_HELD";
+    }
     const moved = await tx.productMapping.updateMany({
       where: actedWhere(ctx),
       data: { state: "DELETING" },
@@ -1019,8 +1058,14 @@ async function applied(ctx: Ctx) {
   await deleteHooks.effect?.("applied");
 }
 
-/** Deleted in both stores: no call, archive BOTH_GONE with the bases only, then the tombstone. */
+/**
+ * Deleted in both stores: no call, archive BOTH_GONE with the bases only, then the
+ * tombstone. Except when this job sent the app's own delete earlier and its answer was
+ * lost (stillThere): the twin's going is then that delete landing late, so it is APPLIED,
+ * with the live copy stage 4 saved.
+ */
 async function bothGone(ctx: Ctx) {
+  let landedLate = false;
   await prisma.$transaction(async (tx) => {
     const now = await databaseNow(tx);
     const moved = await tx.productMapping.updateMany({
@@ -1033,9 +1078,18 @@ async function bothGone(ctx: Ctx) {
     });
     if (!moved.count) return;
     await ensureArchive(tx, ctx, now);
+    const sent = await tx.writeIntent.findFirst({
+      where: {
+        productMappingId: ctx.link.id,
+        kind: "DELETE",
+        jobId: ctx.job.id,
+      },
+      orderBy: { startedAt: "desc" },
+    });
+    landedLate = !!sent;
     await tx.productArchive.updateMany({
       where: { productMappingId: ctx.link.id, status: { in: LIVE_ARCHIVE } },
-      data: { status: "BOTH_GONE", appliedAt: now },
+      data: { status: landedLate ? "APPLIED" : "BOTH_GONE", appliedAt: now },
     });
     await tx.writeIntent.updateMany({
       where: {
@@ -1045,20 +1099,32 @@ async function bothGone(ctx: Ctx) {
       },
       data: { status: "NOT_APPLIED", resolvedAt: now },
     });
+    if (sent)
+      await tx.writeIntent.update({
+        where: { id: sent.id },
+        data: { status: "APPLIED", resolvedAt: now },
+      });
     await tombstone(tx, ctx, now);
     await tx.auditEvent.create({
       data: {
         actor: "system:delete",
-        shopDomain: shopOfSide(ctx.pair, ctx.deleted),
+        shopDomain: shopOfSide(ctx.pair, landedLate ? ctx.twin : ctx.deleted),
         workspaceId: ctx.link.workspaceId,
         action: "PRODUCT_DELETED",
         resourceType: "ProductMapping",
         resourceId: ctx.link.id,
-        details: { bothGone: true },
+        details: landedLate
+          ? {
+              side: ctx.twin,
+              gid: ctx.gids[ctx.twin],
+              deletedFirstIn: ctx.deleted,
+              landedLate: true,
+            }
+          : { bothGone: true },
       },
     });
   });
-  return endWith(ctx, "BOTH_GONE");
+  return endWith(ctx, landedLate ? "APPLIED" : "BOTH_GONE");
 }
 
 /** The side whose values win when a link is linked again: the copy's origin. */
@@ -1105,10 +1171,36 @@ async function existsAfterAll(ctx: Ctx) {
         prisma,
       );
     } catch (error) {
-      // The twin went meanwhile: stage 3 decides again from fresh reads.
-      if (error instanceof DomainError)
-        return reschedule(ctx, HELD_RECHECK_MS, error.code);
-      throw error;
+      if (!(error instanceof DomainError)) throw error;
+      // The twin went meanwhile. Proven gone, there is nothing to link or delete: the
+      // link goes back to ABANDONED holding the product that exists, the twin's GID
+      // retired, and the archive is cancelled. Otherwise stage 3 decides again.
+      const twinGone = await proveGone(ctx, ctx.twin);
+      if (twinGone === STOPPED) return STOPPED;
+      if (!twinGone) return reschedule(ctx, HELD_RECHECK_MS, error.code);
+      const gid = ctx.gids[ctx.twin];
+      await prisma.$transaction(async (tx) => {
+        const now = await databaseNow(tx);
+        const moved = await tx.productMapping.updateMany({
+          where: actedWhere(ctx),
+          data: {
+            ...(ctx.link.sourceShopDomain === shopOfSide(ctx.pair, ctx.twin)
+              ? { sourceProductGid: null }
+              : { targetProductGid: null }),
+            state: "ABANDONED",
+            retiredGids: [
+              ...tagsOf(ctx.link.retiredGids).filter((value) => value !== gid),
+              gid,
+            ],
+            deleteDueAt: null,
+            deletedSide: null,
+            deleteGatesOpenAtSeen: null,
+          },
+        });
+        if (moved.count)
+          await cancelArchive(tx, ctx, now, { stray, twinGone: gid });
+      });
+      return endWith(ctx, "TWIN_GONE");
     }
     await prisma.$transaction(async (tx) => {
       const now = await databaseNow(tx);
@@ -1440,6 +1532,12 @@ async function runDelete(
     twin: otherSide(deleted),
     gids: { A: sides.A.productGid, B: sides.B.productGid },
   };
+  // Run early (Retry on the Activity page sets availableAt to now): the grace is not
+  // over, so the job waits for the due time, with no read.
+  if (link.state === "DELETE_WAIT" && !payload.deleteNow && link.deleteDueAt) {
+    const ahead = link.deleteDueAt.getTime() - (await databaseNow()).getTime();
+    if (ahead > 0) return reschedule(ctx, ahead, "NOT_DUE");
+  }
   // A DELETING link goes straight to stage 5's decision by nodes.
   if (link.state === "DELETING") return decide(ctx);
   return due(ctx);
@@ -1468,6 +1566,10 @@ export async function rearmDeletes(now: Date, linkId?: string) {
     FROM "ProductMapping" m
     WHERE m.state IN ('DELETE_WAIT','DELETING')
       AND (${linkId ?? null}::text IS NULL OR m.id = ${linkId ?? null}::text)
+      AND EXISTS (SELECT 1 FROM "StorePair" p WHERE p."workspaceId" = m."workspaceId"
+        AND p.status = 'VERIFIED'
+        AND ((p."sourceShop" = m."sourceShopDomain" AND p."targetShop" = m."targetShopDomain")
+          OR (p."sourceShop" = m."targetShopDomain" AND p."targetShop" = m."sourceShopDomain")))
       AND NOT EXISTS (SELECT 1 FROM "SyncJob" j WHERE j."linkId" = m.id
         AND j.operation = 'PRODUCT_DELETE' AND j.status IN ('PENDING','RETRY','RUNNING'))
     ORDER BY m.id LIMIT 500`;
@@ -1495,6 +1597,23 @@ export async function rearmDeletes(now: Date, linkId?: string) {
       link.state === "DELETING"
         ? now
         : new Date(Math.max(now.getTime(), dueAt.getTime()));
+    // A DELETING link goes on under the trigger of the job that started it, its intent's:
+    // a Delete now with AUTOMATIC off is claimed only as the owner's.
+    let started: Record<string, string | boolean> = {};
+    if (link.state === "DELETING") {
+      const intent = await prisma.writeIntent.findFirst({
+        where: { productMappingId: link.id, kind: "DELETE", status: "PENDING" },
+        orderBy: { startedAt: "desc" },
+      });
+      const origin = intent?.jobId
+        ? await prisma.syncJob.findUnique({ where: { id: intent.jobId } })
+        : null;
+      if (origin)
+        started = {
+          ...triggerPayload(jobTrigger(origin.payload)),
+          ...(payloadOf(origin).deleteNow ? { deleteNow: true } : {}),
+        };
+    }
     await prisma.$transaction(async (tx) => {
       const job = {
         workspaceId: link.workspaceId,
@@ -1503,7 +1622,7 @@ export async function rearmDeletes(now: Date, linkId?: string) {
         targetShop: pair.targetShop,
         lane: LANES.LIVE,
         linkId: link.id,
-        payload: { dueAt: dueAt.toISOString() },
+        payload: { dueAt: dueAt.toISOString(), ...started },
         availableAt,
       };
       const queuedJob = await queueJob(tx, {
@@ -1835,6 +1954,14 @@ export async function keepProduct(actor: Actor, input: unknown) {
         "This product is not waiting to delete.",
         409,
       );
+    // A stray is SyncPilot's own leftover copy, not a product a person deleted: Keep it
+    // would retire the product it copies and copy the stray back over it.
+    if (objectOf((await liveArchive(tx, link.id))?.lastCopy).stray === true)
+      throw new DomainError(
+        "STRAY",
+        "This is SyncPilot's own leftover copy, not a deleted product. It settles at the due time.",
+        409,
+      );
     assertDeleteRun(automation);
     return keepTransaction(
       tx,
@@ -2083,22 +2210,39 @@ export async function keepVariant(actor: Actor, input: unknown) {
   });
 }
 
-/** The links a delete hold on this side keeps waiting: every pending delete from that side. */
+/**
+ * The links a delete hold on this side keeps waiting: every delete from that side still
+ * in its grace. A DELETE_HELD link is held by the gates, not the guard, and only Delete
+ * now or Keep it ends it; a stray is SyncPilot's own leftover copy, which no person
+ * deleted. Neither is the guard's to restore.
+ */
 async function heldDeletes(
   tx: Tx,
   workspaceId: string,
   pair: StorePair,
   side: Side,
+  take?: number,
 ) {
   const shops = [pair.sourceShop, pair.targetShop];
+  const strays = await tx.productArchive.findMany({
+    where: {
+      workspaceId,
+      status: { in: LIVE_ARCHIVE },
+      lastCopy: { path: ["stray"], equals: true },
+    },
+    select: { productMappingId: true },
+  });
   return tx.productMapping.findMany({
     where: {
       workspaceId,
       sourceShopDomain: { in: shops },
       targetShopDomain: { in: shops },
-      state: { in: ["DELETE_WAIT", "DELETE_HELD"] },
+      state: "DELETE_WAIT",
       deletedSide: side,
+      id: { notIn: strays.map((row) => row.productMappingId) },
     },
+    orderBy: { id: "asc" },
+    take,
   });
 }
 
@@ -2122,40 +2266,46 @@ async function deleteHold(actor: Actor, tx: Tx, side: Side) {
  */
 export async function restoreHeldDeletes(actor: Actor, input: unknown) {
   const { side } = sideInput.parse(input);
-  return serial(async (tx) => {
-    const { automation, now, workspaceId, pair, holds, key } = await deleteHold(
-      actor,
-      tx,
-      side,
-    );
-    const links = await heldDeletes(tx, workspaceId, pair, side);
-    for (const link of links)
-      await keepTransaction(
+  // A transaction per 100 links, so a large bulk delete commits in parts instead of
+  // rolling back at the timeout; the batch that finds the last ends the hold.
+  const batch = 100;
+  let restored = 0;
+  for (;;) {
+    const kept = await serial(async (tx) => {
+      const { automation, now, workspaceId, pair, holds, key } =
+        await deleteHold(actor, tx, side);
+      const links = await heldDeletes(tx, workspaceId, pair, side, batch);
+      for (const link of links)
+        await keepTransaction(
+          tx,
+          { link, pair, by: actorKey(actor), ownerAt: now, reason: "RESTORE" },
+          now,
+        );
+      if (links.length === batch) return { count: links.length, last: false };
+      delete holds[key];
+      await tx.pairAutomation.update({
+        where: { id: automation.id },
+        data: { holds: holds as Prisma.InputJsonObject },
+      });
+      await audit(
         tx,
-        { link, pair, by: actorKey(actor), ownerAt: now, reason: "RESTORE" },
-        now,
+        actor,
+        actor.shop,
+        workspaceId,
+        "GUARD_RESTORE",
+        "PairAutomation",
+        automation.id,
+        {
+          kind: "PRODUCT_DELETES",
+          side,
+          links: restored + links.length,
+        },
       );
-    delete holds[key];
-    await tx.pairAutomation.update({
-      where: { id: automation.id },
-      data: { holds: holds as Prisma.InputJsonObject },
+      return { count: links.length, last: true };
     });
-    await audit(
-      tx,
-      actor,
-      actor.shop,
-      workspaceId,
-      "GUARD_RESTORE",
-      "PairAutomation",
-      automation.id,
-      {
-        kind: "PRODUCT_DELETES",
-        side,
-        links: links.length,
-      },
-    );
-    return { restored: links.length };
-  });
+    restored += kept.count;
+    if (kept.last) return { restored };
+  }
 }
 
 /**
@@ -2313,6 +2463,36 @@ export async function deletedProductsPage(actor: Actor, page = 1) {
         orderBy: { seenAt: "desc" },
       })
     : [];
+  // An edit to the twin during the wait is not synced; its delivery leaves the twin's
+  // dirty row unprocessed, which is what the countdown's "Edited in ..." shows, with its
+  // time. Stage 3 later saves the fields it changed with the last copy.
+  const twinOf = (link: ProductMapping) =>
+    link.deletedSide === "A" || link.deletedSide === "B"
+      ? productSides(link, pair)[otherSide(link.deletedSide)]
+      : null;
+  const twins = pending.flatMap((link) => {
+    const twin = twinOf(link);
+    return twin?.productGid
+      ? [{ shopDomain: twin.shop, gid: twin.productGid }]
+      : [];
+  });
+  const twinRows = twins.length
+    ? await prisma.dirtyResource.findMany({
+        where: { kind: "PRODUCT", OR: twins },
+      })
+    : [];
+  const editedAt = (link: ProductMapping, seenAt: Date | undefined) => {
+    const twin = twinOf(link);
+    const row = twinRows.find(
+      (r) => r.shopDomain === twin?.shop && r.gid === twin?.productGid,
+    );
+    return row &&
+      seenAt &&
+      row.version > row.processedVersion &&
+      row.lastSeenAt > seenAt
+      ? row.lastSeenAt
+      : null;
+  };
   const holds = readHolds(automation?.holds);
   const now = await databaseNow();
   return {
@@ -2336,11 +2516,19 @@ export async function deletedProductsPage(actor: Actor, page = 1) {
         link.deletedSide === "A" || link.deletedSide === "B"
           ? link.deletedSide
           : null;
+      // The app's own leftover copy, not a product a person deleted: no Keep it.
+      const stray = objectOf(archive?.lastCopy).stray === true;
       return {
         linkId: link.id,
         state: link.state,
         title: archive ? archiveView(archive).title : null,
-        deletedFromShop: side ? shopOfSide(pair, side) : null,
+        stray,
+        note: !stray
+          ? null
+          : link.state === "DELETE_HELD"
+            ? "SyncPilot's own leftover copy, held: Delete now removes it."
+            : "SyncPilot's own leftover copy; it settles at the due time.",
+        deletedFromShop: side && !stray ? shopOfSide(pair, side) : null,
         survivorShop: side ? shopOfSide(pair, otherSide(side)) : null,
         dueAt: link.deleteDueAt,
         // A delete seen with a gate closed waits for Delete now, not for a countdown.
@@ -2349,6 +2537,7 @@ export async function deletedProductsPage(actor: Actor, page = 1) {
         edited: archive?.editedSinceBase
           ? objectOf(archive.editedSinceBase)
           : null,
+        editedAt: editedAt(link, archive?.seenAt),
         lastError: link.lastError,
       };
     }),
