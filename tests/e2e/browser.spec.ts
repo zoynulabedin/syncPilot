@@ -257,7 +257,7 @@ test("a real browser signs in to two stores at once, pairs them, and each tab st
     const menu = await tabA
       .locator("nav.sp-nav a")
       .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
-    expect(menu).toHaveLength(12);
+    expect(menu).toHaveLength(13);
     for (const href of [...menu, dashboard(a, "/app/stores")]) {
       expect(new URL(href!, BASE).searchParams.get("shop")).toBe(a);
       await tabA.locator(`nav.sp-nav a[href="${href}"]`).click();

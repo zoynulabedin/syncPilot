@@ -6,6 +6,21 @@ import {
   retryJob,
 } from "../services/control-plane.server";
 import {
+  approveDeleteDirection,
+  deleteNow,
+  deleteVariantNow,
+  keepProduct,
+  keepVariant,
+  letDeletesThrough,
+  restoreHeldDeletes,
+  withdrawDeleteDirection,
+} from "../services/delete-flow.server";
+import {
+  pairMediaByPosition,
+  retryMedia,
+  skipMedia,
+} from "../services/media-actions.server";
+import {
   ignoreNewProducts,
   letNewProductsThrough,
   skipRejectedField,
@@ -36,6 +51,8 @@ import {
   switchPairToClamp,
 } from "../services/stock-actions.server";
 import { resolveCopyHold, retryFailed } from "../services/switch-on.server";
+// Not a React hook: package 5's "Use store A's" service, named apart for the hooks lint.
+import { useStoreStructure as chooseStructure } from "../services/variant-pass.server";
 import { textField } from "./actions.server";
 
 /**
@@ -178,6 +195,13 @@ export async function runOwnerAction(
           success: `Let through: ${copies + products} products are copied now.`,
         };
       }
+      // Package 7's own Let these through: the waiting deletes run at their due times.
+      if (input.kind === "PRODUCT_DELETES") {
+        const { links } = await letDeletesThrough(actor, { side: input.side });
+        return {
+          success: `Let through: ${links} waiting deletes run at their due times.`,
+        };
+      }
       const { links } = await letGuardThrough(actor, input);
       return { success: `Let through: ${links} products sync now.` };
     }
@@ -202,13 +226,64 @@ export async function runOwnerAction(
         success: `Ignored: ${links + products} products are not copied.`,
       };
     }
-    case "guard-restore":
-      // Restore applies Keep it to each held delete (5.5 stage 2), which package 7 builds.
-      throw new DomainError(
-        "NOT_AVAILABLE",
-        "Restore is not available yet.",
-        409,
-      );
+    case "guard-restore": {
+      // Restore applies Keep it to each held delete (5.5 stage 2, section 11).
+      const input = guard();
+      if (input.kind !== "PRODUCT_DELETES")
+        throw new DomainError(
+          "ACTION_INVALID",
+          "Restore applies only to product deletes.",
+          409,
+        );
+      const { restored } = await restoreHeldDeletes(actor, { side: input.side });
+      return {
+        success: `Restored: ${restored} products are copied back into the store that deleted them.`,
+      };
+    }
+    // ---- deletes (package 7, 5.5 and section 9) ----
+    case "delete-now":
+      await deleteNow(actor, { linkId: field("linkId") });
+      return { success: "Queued: this product is deleted now, after a fresh read." };
+    case "keep-it":
+      await keepProduct(actor, { linkId: field("linkId") });
+      return {
+        success: "Kept: the product is copied back into the store that deleted it.",
+      };
+    case "variant-delete-now":
+      await deleteVariantNow(actor, { rowId: field("rowId") });
+      return { success: "Queued: this variant is removed now, after a fresh read." };
+    case "variant-keep":
+      await keepVariant(actor, { rowId: field("rowId") });
+      return {
+        success: "Kept: the variant is created again in the store that removed it.",
+      };
+    case "delete-approve":
+      await approveDeleteDirection(actor, { direction: field("direction") });
+      return {
+        success:
+          "Approved. Deletes seen from now on in that direction can run; a delete already held still waits for Delete now.",
+      };
+    case "delete-withdraw":
+      await withdrawDeleteDirection(actor, { direction: field("direction") });
+      return {
+        success: "Withdrawn. Deletes in that direction now wait for Delete now.",
+      };
+    // ---- variants and images (packages 5 and 6) ----
+    case "structure-use":
+      await chooseStructure(actor, { linkId: field("linkId"), use: field("use") });
+      return {
+        success:
+          "Queued: the other store takes this store's options and variants at the next pass.",
+      };
+    case "media-pair":
+      await pairMediaByPosition(actor, { conflictId: field("conflictId") });
+      return { success: "Paired by position." };
+    case "media-skip":
+      await skipMedia(actor, { conflictId: field("conflictId") });
+      return { success: "Skipped: these images stay as they are and are not synced." };
+    case "media-retry":
+      await retryMedia(actor, { conflictId: field("conflictId") });
+      return { success: "Retrying: the image is checked again now." };
     // ---- products ----
     case "product-sync":
       await syncThisProduct(actor, { linkId: field("linkId") });

@@ -649,6 +649,7 @@ test("the whole sign-in works on the production build, every page renders withou
         "/app/automatic-sync",
         "/app/activity",
         "/app/conflicts",
+        "/app/deleted-products",
         "/app/settings",
         "/app/help",
       ]),

@@ -311,14 +311,16 @@ export type GuardChoice = "LET_THROUGH" | "UNDO" | "IGNORE" | "RESTORE";
 export function guardChoices(kind: string): GuardChoice[] {
   if (kind === "NEW_PRODUCTS") return ["LET_THROUGH", "IGNORE"];
   if (kind === "PRODUCT_DELETES") return ["LET_THROUGH", "RESTORE"];
-  if (kind === "WIPED" || kind === "SHOP_MISMATCH") return ["LET_THROUGH"];
+  // Removals are let through, never undone (product-actions.server.ts's REMOVAL_KINDS).
+  if (kind === "WIPED" || kind === "SHOP_MISMATCH" || kind === "VARIANT_REMOVALS")
+    return ["LET_THROUGH"];
   return ["LET_THROUGH", "UNDO"];
 }
-/** Choices whose service arrives with a later package; rendered once it is wired. */
-export const PENDING_GUARD_CHOICES: Partial<Record<string, GuardChoice[]>> = {
-  // Package 7 adds deletes: Let these through and Restore for PRODUCT_DELETES.
-  PRODUCT_DELETES: ["LET_THROUGH", "RESTORE"],
-};
+/**
+ * Choices whose service arrives with a later package; rendered once it is wired. Every
+ * choice has its service now: deletes' Let these through and Restore are package 7's.
+ */
+export const PENDING_GUARD_CHOICES: Partial<Record<string, GuardChoice[]>> = {};
 
 export function guardActions(kind: string, side: Side): RowAction[] {
   const pending = PENDING_GUARD_CHOICES[kind] ?? [];

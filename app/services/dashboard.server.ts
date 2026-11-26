@@ -485,6 +485,37 @@ function stockSideRow(
   };
 }
 
+/** Delete now and Keep it on a held delete (5.5 stage 3); Keep it never for a stray. */
+function deleteChoices(linkId: string, stray: boolean): RowAction[] {
+  return [
+    {
+      intent: "delete-now",
+      label: "Delete now",
+      fields: { linkId },
+      danger: true,
+      confirm:
+        "Delete now reads both stores again and deletes the product in the store that still has it, if deletes are on and that direction is approved. Continue?",
+    },
+    ...(stray ? [] : [{ intent: "keep-it", label: "Keep it", fields: { linkId } }]),
+  ];
+}
+/** Links whose live archive row is a stray's: SyncPilot's own leftover copy (5.3 step 2). */
+async function strayLinks(linkIds: string[]) {
+  if (!linkIds.length) return new Set<string>();
+  const rows = await prisma.productArchive.findMany({
+    where: {
+      productMappingId: { in: linkIds },
+      status: { in: ["WAITING", "SAVED", "HELD"] },
+    },
+    select: { productMappingId: true, lastCopy: true },
+  });
+  return new Set(
+    rows
+      .filter((row) => asObject(row.lastCopy).stray === true)
+      .map((row) => row.productMappingId),
+  );
+}
+
 const copyHold = (
   conflictId: string,
   action: string,
@@ -499,6 +530,8 @@ function productConflictRow(
   ctx: Ctx,
   conflict: SyncConflict,
   subject: string,
+  /** The link the row names, when it waits to delete or is held (package 7). */
+  deleting?: { id: string; state: string; stray: boolean },
 ): NeedsALookRow {
   const details = asObject(conflict.details);
   const side = sideOf(details.side);
@@ -576,18 +609,39 @@ function productConflictRow(
         "Writes kept going back and forth, so this product stopped syncing. Make both stores agree by hand if needed, then resume it.",
       );
     case "MEDIA_PAIRING":
-    case "MEDIA_FAILED":
-    case "STRUCTURE_HOLD":
-      // Pair by position, Skip and Retry (images), and Use store A's or B's
-      // (variants), arrive with those packages' services.
       return row(
-        [],
+        [
+          {
+            intent: "media-pair",
+            label: "Pair by position",
+            fields: { conflictId: conflict.id },
+          },
+          { intent: "media-skip", label: "Skip", fields: { conflictId: conflict.id } },
+        ],
+        "SyncPilot could not tell which image in one store is which in the other. Pair them in their stores' order, or skip them: they then stay as they are and are not synced.",
+      );
+    case "MEDIA_FAILED":
+      return row(
+        [{ intent: "media-retry", label: "Retry", fields: { conflictId: conflict.id } }],
         typeof details.code === "string"
           ? `Shopify said: ${details.code.replaceAll("_", " ").toLowerCase()}.`
-          : conflict.code === "STRUCTURE_HOLD"
-            ? "The two products' options differ. Make them match in Shopify; the hold closes by itself once they do."
-            : null,
+          : null,
       );
+    case "STRUCTURE_HOLD": {
+      // "Use store A's" or "Use store B's" (5.4 Structure): the other store takes the
+      // chosen store's options and variants; refused while deletes are off.
+      const linkId = conflict.resourceId ?? "";
+      return row(
+        (["A", "B"] as const).map((use) => ({
+          intent: "structure-use",
+          label: `Use ${ctx.shops[use]}'s`,
+          fields: { linkId, use },
+          danger: true,
+          confirm: `${ctx.shops[otherSide(use)]} takes ${ctx.shops[use]}'s options and variants; variants only ${ctx.shops[otherSide(use)]} has are removed. Continue?`,
+        })),
+        "The two products' options differ. Make them match in Shopify, and the hold closes by itself, or use one store's options in both.",
+      );
+    }
     default:
       if (conflict.policyId)
         return row(
@@ -605,9 +659,14 @@ function productConflictRow(
           ],
           `From a reviewed plan: ${text(details.message ?? conflict.field ?? conflict.code)}`,
         );
-      // A code this page does not know yet (a later package's): its message, no choice.
+      // A code this page does not know yet (a later package's): its message, and the
+      // delete choices of the link it names when that link is in the delete flow.
       return row(
-        [],
+        deleting?.state === "DELETE_HELD"
+          ? deleteChoices(deleting.id, deleting.stray)
+          : deleting?.state === "DELETE_WAIT" && !deleting.stray
+            ? [{ intent: "keep-it", label: "Keep it", fields: { linkId: deleting.id } }]
+            : [],
         typeof details.message === "string"
           ? details.message
           : conflict.field
@@ -835,6 +894,11 @@ async function needsALook(ctx: Ctx, limit: number) {
       })
     : [];
   const titles = await titlesOf(ctx, [...rowLinks, ...links], gidsOfRows);
+  const inDeleteFlow = (link: { state: string }) =>
+    link.state === "DELETE_HELD" || link.state === "DELETE_WAIT";
+  const strays = await strayLinks(
+    [...links, ...rowLinks].filter(inDeleteFlow).map((link) => link.id),
+  );
   for (const conflict of conflicts) {
     if (conflict.resourceId) coveredIds.add(conflict.resourceId);
     if (STOCK_CODES.has(conflict.code)) {
@@ -861,7 +925,17 @@ async function needsALook(ctx: Ctx, limit: number) {
       titles.get(conflict.resourceId ?? "") ??
       (typeof gid === "string" ? titles.get(gid) : undefined) ??
       (conflict.resourceId ? `Item ${tail(conflict.resourceId)}` : "Workspace");
-    rows.push(productConflictRow(ctx, conflict, subject));
+    const named = rowLinks.find(
+      (link) => link.id === conflict.resourceId && inDeleteFlow(link),
+    );
+    rows.push(
+      productConflictRow(
+        ctx,
+        conflict,
+        subject,
+        named && { id: named.id, state: named.state, stray: strays.has(named.id) },
+      ),
+    );
   }
   // Stock states with no row of their own. A whole-key state shows once per key.
   const keyRows = new Set<string>();
@@ -928,6 +1002,7 @@ async function needsALook(ctx: Ctx, limit: number) {
     else if (link.state === "DELETE_HELD") {
       const sides = productSides(link, pair);
       const deleted = sideOf(link.deletedSide);
+      const stray = strays.has(link.id);
       rows.push({
         id: `link:${link.id}`,
         code: "DELETE_HELD_LINK",
@@ -938,8 +1013,7 @@ async function needsALook(ctx: Ctx, limit: number) {
           ? `Deleted in ${shops[deleted]}; ${shops[otherSide(deleted)]} still has it${sides[otherSide(deleted)].productGid ? "" : " (no copy)"}. Nothing is deleted until deletes are on and that direction is approved.`
           : "A delete waits for the delete switch and its approval.",
         at: link.deleteDueAt,
-        // Delete now and Keep it arrive with deletes (package 7).
-        actions: [],
+        actions: deleteChoices(link.id, stray),
       });
     } else
       rows.push({
@@ -965,7 +1039,19 @@ async function needsALook(ctx: Ctx, limit: number) {
       detail:
         "A variant was removed in one store. Nothing is removed in the other until deletes are on and that direction is approved.",
       at: row.createdAt,
-      actions: [],
+      // 5.4 Variants step 4: Delete now removes it in the other store; Keep it creates it
+      // again where it was removed.
+      actions: [
+        {
+          intent: "variant-delete-now",
+          label: "Delete now",
+          fields: { rowId: row.id },
+          danger: true,
+          confirm:
+            "Delete now removes this variant in the store that still has it, if deletes are on and that direction is approved. Continue?",
+        },
+        { intent: "variant-keep", label: "Keep it", fields: { rowId: row.id } },
+      ],
     });
   for (const group of excluded)
     rows.push({
@@ -1194,6 +1280,7 @@ async function waitingToDelete(ctx: Ctx, limit: number) {
     take: limit,
   });
   const titles = await titlesOf(ctx, links);
+  const strays = await strayLinks(links.map((link) => link.id));
   return links.map((link) => {
     const deleted = sideOf(link.deletedSide);
     return {
@@ -1202,6 +1289,8 @@ async function waitingToDelete(ctx: Ctx, limit: number) {
       deletedIn: deleted ? shops[deleted] : null,
       deletesIn: deleted ? shops[otherSide(deleted)] : null,
       dueAt: link.deleteDueAt,
+      // Keep it restores into the store that deleted it; a stray is no person's delete.
+      canKeep: !strays.has(link.id),
     };
   });
 }

@@ -213,12 +213,16 @@ describe("each stop's choices", () => {
       "STATUS_AWAY",
       "AUTO_OVERWRITES",
       "PRICES",
+      "SUSPICIOUS_PRICES",
+      "IMAGE_REMOVALS",
     ])
       expect(offered(kind)).toEqual(["guard-let-through", "guard-undo"]);
     expect(offered("WIPED")).toEqual(["guard-let-through"]);
     expect(offered("SHOP_MISMATCH")).toEqual(["guard-let-through"]);
-    // Deletes' choices arrive with package 7.
-    expect(offered("PRODUCT_DELETES")).toEqual([]);
+    // Removals are let through, never undone (package 5).
+    expect(offered("VARIANT_REMOVALS")).toEqual(["guard-let-through"]);
+    // Package 7's deletes: its own Let these through, and Restore.
+    expect(offered("PRODUCT_DELETES")).toEqual(["guard-let-through", "guard-restore"]);
   });
 
   it("carries the kind and the side to the service", () => {

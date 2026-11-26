@@ -210,6 +210,7 @@ export const dashboard = (overrides: Record<string, unknown> = {}) => ({
       deletedIn: partner,
       deletesIn: shop,
       dueAt: "2026-11-26T08:10:00.000Z",
+      canKeep: true,
     },
   ],
   recentErrors: [

@@ -58,6 +58,18 @@ const mocks = vi.hoisted(() => ({
   ignoreNewProducts: vi.fn(),
   tryFieldAgain: vi.fn(),
   skipRejectedField: vi.fn(),
+  deleteNow: vi.fn(),
+  keepProduct: vi.fn(),
+  deleteVariantNow: vi.fn(),
+  keepVariant: vi.fn(),
+  letDeletesThrough: vi.fn(),
+  restoreHeldDeletes: vi.fn(),
+  approveDeleteDirection: vi.fn(),
+  withdrawDeleteDirection: vi.fn(),
+  useStoreStructure: vi.fn(),
+  pairMediaByPosition: vi.fn(),
+  skipMedia: vi.fn(),
+  retryMedia: vi.fn(),
 }));
 vi.mock("../app/db.server", () => ({ default: {} }));
 vi.mock("../app/shopify.server", () => ({
@@ -108,6 +120,24 @@ vi.mock("../app/services/product-actions.server", () => ({
 vi.mock("../app/services/switch-on.server", () => ({
   resolveCopyHold: mocks.resolveCopyHold,
   retryFailed: mocks.retryFailed,
+}));
+vi.mock("../app/services/delete-flow.server", () => ({
+  deleteNow: mocks.deleteNow,
+  keepProduct: mocks.keepProduct,
+  deleteVariantNow: mocks.deleteVariantNow,
+  keepVariant: mocks.keepVariant,
+  letDeletesThrough: mocks.letDeletesThrough,
+  restoreHeldDeletes: mocks.restoreHeldDeletes,
+  approveDeleteDirection: mocks.approveDeleteDirection,
+  withdrawDeleteDirection: mocks.withdrawDeleteDirection,
+}));
+vi.mock("../app/services/variant-pass.server", () => ({
+  useStoreStructure: mocks.useStoreStructure,
+}));
+vi.mock("../app/services/media-actions.server", () => ({
+  pairMediaByPosition: mocks.pairMediaByPosition,
+  skipMedia: mocks.skipMedia,
+  retryMedia: mocks.retryMedia,
 }));
 vi.mock("../app/services/needs-a-look-actions.server", () => ({
   letNewProductsThrough: mocks.letNewProductsThrough,
@@ -387,6 +417,71 @@ describe("every owner choice reaches its service with the form's values", () => 
       { id: "c1", resolution: "RETRY" },
     ],
     ["job-retry", [["id", "job-1"]], "retryJob", "job-1"],
+    // Packages 5, 6 and 7, wired to the dashboard.
+    [
+      "guard-let-through",
+      [
+        ["kind", "PRODUCT_DELETES"],
+        ["side", "B"],
+      ],
+      "letDeletesThrough",
+      { side: "B" },
+    ],
+    [
+      "guard-restore",
+      [
+        ["kind", "PRODUCT_DELETES"],
+        ["side", "A"],
+      ],
+      "restoreHeldDeletes",
+      { side: "A" },
+    ],
+    [
+      "guard-let-through",
+      [
+        ["kind", "VARIANT_REMOVALS"],
+        ["side", "A"],
+      ],
+      "letGuardThrough",
+      { kind: "VARIANT_REMOVALS", side: "A" },
+    ],
+    [
+      "guard-undo",
+      [
+        ["kind", "IMAGE_REMOVALS"],
+        ["side", "B"],
+      ],
+      "undoGuardHold",
+      { kind: "IMAGE_REMOVALS", side: "B" },
+    ],
+    ["delete-now", [["linkId", "l9"]], "deleteNow", { linkId: "l9" }],
+    ["keep-it", [["linkId", "l9"]], "keepProduct", { linkId: "l9" }],
+    ["variant-delete-now", [["rowId", "v1"]], "deleteVariantNow", { rowId: "v1" }],
+    ["variant-keep", [["rowId", "v1"]], "keepVariant", { rowId: "v1" }],
+    [
+      "delete-approve",
+      [["direction", "A_TO_B"]],
+      "approveDeleteDirection",
+      { direction: "A_TO_B" },
+    ],
+    [
+      "delete-withdraw",
+      [["direction", "B_TO_A"]],
+      "withdrawDeleteDirection",
+      { direction: "B_TO_A" },
+    ],
+    [
+      "structure-use",
+      [
+        ["linkId", "l2"],
+        ["use", "B"],
+      ],
+      "useStoreStructure",
+      { linkId: "l2", use: "B" },
+    ],
+    ["media-pair", [["conflictId", "c7"]], "pairMediaByPosition", { conflictId: "c7" }],
+    ["media-skip", [["conflictId", "c7"]], "skipMedia", { conflictId: "c7" }],
+    ["media-retry", [["conflictId", "c8"]], "retryMedia", { conflictId: "c8" }],
   ];
   const results: Partial<Record<keyof typeof mocks, unknown>> = {
     resumePair: { rebaselined: 0 },
@@ -399,6 +494,8 @@ describe("every owner choice reaches its service with the form's values", () => 
     undoGuardHold: { links: 2 },
     letNewProductsThrough: { copies: 1, products: 2 },
     ignoreNewProducts: { links: 1, products: 2 },
+    letDeletesThrough: { links: 7 },
+    restoreHeldDeletes: { restored: 64 },
   };
 
   it.each(cases)("%s", async (intent, fields, service, input) => {
@@ -415,7 +512,7 @@ describe("every owner choice reaches its service with the form's values", () => 
     }
   });
 
-  it("refuses Ignore on another kind, Restore until deletes exist, and an unknown choice, calling nothing", async () => {
+  it("refuses Ignore on another kind, Restore on another kind, and an unknown choice, calling nothing", async () => {
     signIn(owner);
     const ignore = (await dashboardAction(
       post([
@@ -429,11 +526,11 @@ describe("every owner choice reaches its service with the form's values", () => 
     const restore = (await dashboardAction(
       post([
         ["intent", "guard-restore"],
-        ["kind", "PRODUCT_DELETES"],
+        ["kind", "PRICES"],
         ["side", "A"],
       ]),
     )) as { data: { error: string } };
-    expect(restore.data.error).toBe("Restore is not available yet.");
+    expect(restore.data.error).toBe("Restore applies only to product deletes.");
     await expect(
       dashboardAction(post([["intent", "approve-plan"]])),
     ).resolves.toEqual({
@@ -528,7 +625,13 @@ describe("the dashboard page", () => {
     // Every form posts to this store's address.
     for (const [action] of html.matchAll(/action="[^"]*"/g))
       expect(action).toContain(`shop=${shop}`);
-    expect(html).not.toMatch(/Approve|Conflicts &amp; approvals/);
+    expect(html).not.toContain("Conflicts &amp; approvals");
+    // Package 7: Keep it on a waiting delete, and each delete direction's Approve.
+    expect(html).toContain('value="keep-it"');
+    expect(html).toContain('name="linkId" value="l9"');
+    expect(html).toContain('value="delete-approve"');
+    expect(html).toContain(`Approve: deletes in ${shop} reach ${partner}`);
+    expect(html).not.toContain('value="delete-withdraw"');
   });
 
   it("offers Resume and Turn off while paused, with the stock choice when the numbers need one", () => {

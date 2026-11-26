@@ -290,12 +290,12 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Needs a look", () => {
       "stock-stop-put-back",
     ]);
     expect(byCode(rows, "STOCK_STOP")[0].store).toBe(f.b);
-    // The guard's stops, with section 11's choices; deletes wait for package 7.
+    // The guard's stops, with section 11's choices; deletes' are package 7's.
     const holds = byCode(rows, "GUARD_HOLD");
     expect(holds.map((row) => [row.id, intents(row)])).toEqual([
       ["hold:NEW_PRODUCTS:A", ["guard-let-through", "guard-ignore"]],
       ["hold:CHANGED_FIELDS:B", ["guard-let-through", "guard-undo"]],
-      ["hold:PRODUCT_DELETES:A", []],
+      ["hold:PRODUCT_DELETES:A", ["guard-let-through", "guard-restore"]],
     ]);
     expect(intents(byCode(rows, "SKU_AMBIGUOUS")[0])).toEqual(["copy-hold"]);
     expect(byCode(rows, "SKU_AMBIGUOUS")[0].link?.href).toBe("/app/mappings");
@@ -311,12 +311,15 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Needs a look", () => {
       actions: [],
     });
     // The held copy shows once, as its SKU row; a delete row the page does not know
-    // shows its message, and covers its link.
+    // shows its message, covers its link, and takes that held delete's choices.
     expect(codes.filter((code) => code === "HELD_LINK")).toEqual([]);
     expect(byCode(rows, "PRODUCT_DELETE_WAITING")[0]).toMatchObject({
       detail: "A row a later package adds",
-      actions: [],
     });
+    expect(intents(byCode(rows, "PRODUCT_DELETE_WAITING")[0])).toEqual([
+      "delete-now",
+      "keep-it",
+    ]);
     expect(byCode(rows, "DELETE_HELD_LINK")).toEqual([]);
     expect(byCode(rows, "DELETE_HELD_VARIANT")).toHaveLength(1);
     // The old exact-plan path keeps its own decision.
@@ -333,9 +336,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("Needs a look", () => {
       data: { status: "RESOLVED" },
     });
     const again = await getNeedsALook(owner(f));
-    expect(byCode(again.rows, "DELETE_HELD_LINK")[0]).toMatchObject({
-      store: f.b,
-      actions: [],
+    expect(byCode(again.rows, "DELETE_HELD_LINK")[0]).toMatchObject({ store: f.b });
+    expect(intents(byCode(again.rows, "DELETE_HELD_LINK")[0])).toEqual([
+      "delete-now",
+      "keep-it",
+    ]);
+    expect(byCode(again.rows, "DELETE_HELD_LINK")[0].actions[0].fields).toEqual({
+      linkId: gone.link.id,
     });
   });
 

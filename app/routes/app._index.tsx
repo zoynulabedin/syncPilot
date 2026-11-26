@@ -262,12 +262,40 @@ function PairDashboard({ data }: { data: Dashboard }) {
         <Controls data={data} />
         <OpenWrites data={data} />
         {automation && automation.status !== "OFF" && (
-          <p className="sp-muted">
-            Deletes in {pair.A} reach {pair.B}:{" "}
-            {automation.deleteAtoB ? "approved" : "not approved"}. Deletes in{" "}
-            {pair.B} reach {pair.A}:{" "}
-            {automation.deleteBtoA ? "approved" : "not approved"}.
-          </p>
+          <>
+            <p className="sp-muted">
+              Deletes in {pair.A} reach {pair.B}:{" "}
+              {automation.deleteAtoB ? "approved" : "not approved"}. Deletes in{" "}
+              {pair.B} reach {pair.A}:{" "}
+              {automation.deleteBtoA ? "approved" : "not approved"}.
+            </p>
+            {/* Section 9: approve or withdraw each direction, as on Deleted products. */}
+            <div className="sp-actions">
+              {(
+                [
+                  ["A_TO_B", pair.A, pair.B, automation.deleteAtoB],
+                  ["B_TO_A", pair.B, pair.A, automation.deleteBtoA],
+                ] as const
+              ).map(([direction, from, to, approved]) => (
+                <Form method="post" key={direction}>
+                  <input type="hidden" name="direction" value={direction} />
+                  {approved ? (
+                    <Submit
+                      intent="delete-withdraw"
+                      secondary
+                      disabled={!data.canManage}
+                    >
+                      Withdraw: deletes in {from} reach {to}
+                    </Submit>
+                  ) : (
+                    <Submit intent="delete-approve" disabled={!data.canManage}>
+                      Approve: deletes in {from} reach {to}
+                    </Submit>
+                  )}
+                </Form>
+              ))}
+            </div>
+          </>
         )}
       </Section>
       <Section
@@ -296,7 +324,7 @@ function PairDashboard({ data }: { data: Dashboard }) {
           title="Waiting to delete"
           description="Each delete waits out its grace period first."
         >
-          <Table headings={["Product", "Deleted in", "Deletes in", "Due"]}>
+          <Table headings={["Product", "Deleted in", "Deletes in", "Due", ""]}>
             {data.waitingToDelete.map((item) => (
               <tr key={item.linkId}>
                 <td>{item.title}</td>
@@ -304,6 +332,16 @@ function PairDashboard({ data }: { data: Dashboard }) {
                 <td className="sp-gid">{item.deletesIn ?? "—"}</td>
                 <td>
                   <Time value={item.dueAt} />
+                </td>
+                <td>
+                  {item.canKeep && (
+                    <Form method="post">
+                      <input type="hidden" name="linkId" value={item.linkId} />
+                      <Submit intent="keep-it" secondary disabled={!data.canManage}>
+                        Keep it
+                      </Submit>
+                    </Form>
+                  )}
                 </td>
               </tr>
             ))}
