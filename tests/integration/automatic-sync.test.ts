@@ -10,6 +10,7 @@ import {
   vi,
 } from "vitest";
 import prisma from "../../app/db.server";
+import { automationFingerprint } from "../../app/domain/automation";
 import type { Actor } from "../../app/services/authorization.server";
 import {
   assertJobConsent,
@@ -510,6 +511,99 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
       await expect(
         grantAutomaticConsent(f.owner, grantInput(policyId, reviewed.id, 3)),
       ).resolves.toMatchObject({ policyId, status: "ACTIVE" });
+    });
+
+    it("keeps a consent granted before the upgrade only while its runs write the rows it covered, both orientations and ACTIVE only", async () => {
+      const f = await pairFixture();
+      const p = await policy(f);
+      const link = (
+        sourceShopDomain: string,
+        source: number,
+        targetShopDomain: string,
+        target: number,
+      ) =>
+        prisma.productMapping.create({
+          data: {
+            workspaceId: f.workspace.id,
+            sourceShopDomain,
+            sourceProductGid: `gid://shopify/Product/${source}`,
+            targetShopDomain,
+            targetProductGid: `gid://shopify/Product/${target}`,
+            verifiedAt: new Date(),
+            linkKey: randomUUID(),
+          },
+        });
+      const facing = [
+        await link(f.sourceShop, 100, f.targetShop, 200),
+        await link(f.sourceShop, 101, f.targetShop, 201),
+      ];
+      // What a grant before the upgrade stored: this orientation's rows by id, any state.
+      const fingerprint = automationFingerprint(
+        {
+          id: p.id,
+          workspaceId: f.workspace.id,
+          source: f.sourceShop,
+          target: f.targetShop,
+          fields: ["title"],
+          updatedAt: p.updatedAt.toISOString(),
+          pair: f.pair.id,
+        },
+        [...facing]
+          .sort((a, b) => (a.id < b.id ? -1 : 1))
+          .map((m) => ({
+            id: m.id,
+            source: m.sourceProductGid,
+            target: m.targetProductGid,
+            verifiedAt: m.verifiedAt?.toISOString(),
+          })),
+      );
+      const granted = await prisma.automaticConsent.create({
+        data: {
+          workspaceId: f.workspace.id,
+          policyId: p.id,
+          fingerprint,
+          approvedBy: `${f.owner.shop}:${f.owner.userId}`,
+          fields: ["title"],
+          expiresAt: await fromDatabase(60 * MINUTE),
+          intervalMinutes: 15,
+          maxJobs: 3,
+          maxChanges: 10,
+          perRunChanges: 5,
+        },
+      });
+      const run = await inFlight(
+        f,
+        p.id,
+        "AUTO_PREVIEW",
+        "RUNNING",
+        granted.id,
+      );
+      // Nothing it covered changed.
+      await expect(assertJobConsent(run)).resolves.toMatchObject({
+        id: granted.id,
+      });
+      // A covered row that is no longer ACTIVE no longer syncs.
+      await prisma.productMapping.update({
+        where: { id: facing[1].id },
+        data: { state: "UNLINKED" },
+      });
+      await expect(assertJobConsent(run)).rejects.toMatchObject({
+        code: "CONSENT_CHANGED",
+      });
+      await prisma.productMapping.update({
+        where: { id: facing[1].id },
+        data: { state: "ACTIVE" },
+      });
+      await expect(assertJobConsent(run)).resolves.toBeDefined();
+      // A link the other way round, which runs now write and the consent never covered.
+      await link(f.targetShop, 202, f.sourceShop, 102);
+      await expect(
+        processAutomaticPreview(run, async () => {}),
+      ).rejects.toMatchObject({ code: "CONSENT_CHANGED" });
+      expect(await reload(granted.id)).toMatchObject({
+        status: "HELD",
+        usedJobs: 0,
+      });
     });
 
     it('does nothing unless both deployment gates are exactly "true"', async () => {

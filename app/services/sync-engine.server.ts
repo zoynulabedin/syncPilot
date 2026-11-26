@@ -182,7 +182,7 @@ async function assertApprover(
       "The approving owner no longer has active workspace access.",
     );
 }
-async function mappings(
+export async function mappings(
   policy: SyncPolicy,
   db: Database = prisma,
 ): Promise<Mappings> {
@@ -214,6 +214,7 @@ async function mappings(
       return sides.A.productGid && sides.B.productGid
         ? [
             {
+              id: row.id,
               sourceProductGid: sides.A.productGid,
               targetProductGid: sides.B.productGid,
               verifiedAt: row.verifiedAt,

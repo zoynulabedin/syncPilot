@@ -69,6 +69,8 @@ export type PolicyRecord = {
 };
 export type Mappings = {
   products: {
+    /** The mapping row, which automatic consent's fingerprint names. */
+    id?: string;
     sourceProductGid: string;
     targetProductGid: string;
     verifiedAt: Date | null;

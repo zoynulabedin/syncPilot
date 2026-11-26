@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import prisma from "../../app/db.server";
+import { logger } from "../../app/services/logger.server";
 import {
   ERASURE_COVERAGE,
   processPrivacyRequest,
   receivePrivacyRequest,
 } from "../../app/services/privacy.server";
 import { revokeInstallation } from "../../app/services/installation.server";
-import { cleanWorkspaceHistory } from "../../app/services/retention.server";
+import {
+  cleanHistory,
+  cleanWorkspaceHistory,
+} from "../../app/services/retention.server";
 import { purgeSyncRows } from "../../app/services/sync-purge.server";
 import { databaseNow } from "../../app/services/database-clock.server";
 import { useSimulatedClock } from "./simulated-clock";
@@ -429,5 +433,167 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         await clock.reset();
       }
     });
+
+    it("lets a stock update during retention finish first, keeps the rest of the run, and checkpoints what that update committed", async () => {
+      const f = await syncingPair();
+      await prisma.workspace.update({
+        where: { id: f.workspaceId },
+        data: { retentionEnabled: true, retentionDays: 30 },
+      });
+      const { variants } = await linkedProduct(f);
+      const key = await stockKey(f, variants[0], await mappedLocation(f));
+      await prisma.stockKey.update({
+        where: { id: key.id },
+        data: { agreed: 42 },
+      });
+      await prisma.stockEvent.create({
+        data: {
+          workspaceId: f.workspaceId,
+          stockKeyId: key.id,
+          kind: "OBSERVED_ORDER",
+          delta: -1,
+        },
+      });
+      const job = await prisma.syncJob.create({
+        data: {
+          workspaceId: f.workspaceId,
+          policyId: "",
+          sourceShop: f.a,
+          targetShop: f.b,
+          operation: "RECONCILE",
+          status: "SUCCEEDED",
+        },
+      });
+      await clock.advance(91 * DAY);
+      try {
+        // A stock update holds the key, as the stock lane does, until retention waits on it.
+        let locked!: () => void;
+        const holding = new Promise<void>((resolve) => (locked = resolve));
+        const update = prisma.$transaction(
+          async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "StockKey" WHERE id = ${key.id} FOR UPDATE`;
+            await tx.stockKey.update({
+              where: { id: key.id },
+              data: { agreed: 41 },
+            });
+            locked();
+            await waitForKeyLock();
+          },
+          { timeout: 20_000 },
+        );
+        await holding;
+        const [retention, updated] = await Promise.allSettled([
+          cleanWorkspaceHistory(f.workspaceId),
+          update,
+        ]);
+        expect(updated.status).toBe("fulfilled");
+        expect(retention).toMatchObject({
+          status: "fulfilled",
+          value: { jobs: 1, stockEvents: 1 },
+        });
+        expect(
+          await prisma.syncJob.findUnique({ where: { id: job.id } }),
+        ).toBeNull();
+        expect(
+          await prisma.stockEvent.findMany({ where: { stockKeyId: key.id } }),
+        ).toEqual([
+          expect.objectContaining({
+            kind: "CHECKPOINT",
+            agreedAfter: 41,
+            source: "RETENTION",
+          }),
+        ]);
+      } finally {
+        await clock.reset();
+      }
+    });
+
+    it("runs every due workspace's retention when one fails, logs that one, and leaves it due", async () => {
+      const [bad, good] = [await syncingPair(), await syncingPair()];
+      const now = await databaseNow();
+      // Only these two are due, the failing one first.
+      await prisma.workspace.updateMany({
+        where: { id: { notIn: [bad.workspaceId, good.workspaceId] } },
+        data: { lastRetentionAt: now },
+      });
+      for (const [f, lastRetentionAt] of [
+        [bad, null],
+        [good, new Date(now.getTime() - 2 * DAY)],
+      ] as const)
+        await prisma.workspace.update({
+          where: { id: f.workspaceId },
+          data: { retentionEnabled: true, retentionDays: 7, lastRetentionAt },
+        });
+      const closedJob = (f: Pair) =>
+        prisma.syncJob.create({
+          data: {
+            workspaceId: f.workspaceId,
+            policyId: "",
+            sourceShop: f.a,
+            targetShop: f.b,
+            operation: "RECONCILE",
+            status: "SUCCEEDED",
+            updatedAt: new Date(now.getTime() - 8 * DAY),
+          },
+        });
+      const [badJob, goodJob] = [await closedJob(bad), await closedJob(good)];
+      // The failing workspace's run fails at its last step and rolls back whole.
+      await prisma.$executeRawUnsafe(`
+        CREATE OR REPLACE FUNCTION retention_fails() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW."workspaceId" = '${bad.workspaceId}' AND NEW.action = 'RETENTION_COMPLETED' THEN
+            RAISE EXCEPTION 'retention fails';
+          END IF;
+          RETURN NEW;
+        END $$`);
+      await prisma.$executeRawUnsafe(
+        `CREATE TRIGGER retention_fails BEFORE INSERT ON "AuditEvent" FOR EACH ROW EXECUTE FUNCTION retention_fails()`,
+      );
+      const logged = vi.spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        await expect(cleanHistory()).resolves.toBe(2);
+        expect(
+          await prisma.syncJob.findUnique({ where: { id: goodJob.id } }),
+        ).toBeNull();
+        expect(
+          await prisma.syncJob.findUnique({ where: { id: badJob.id } }),
+        ).not.toBeNull();
+        expect(
+          (
+            await prisma.workspace.findUniqueOrThrow({
+              where: { id: bad.workspaceId },
+            })
+          ).lastRetentionAt,
+        ).toBeNull();
+        expect(logged).toHaveBeenCalledWith(
+          expect.objectContaining({
+            workspaceId: bad.workspaceId,
+            code: "RETENTION_FAILED",
+          }),
+          expect.any(String),
+        );
+      } finally {
+        logged.mockRestore();
+        await prisma.$executeRawUnsafe(
+          `DROP TRIGGER IF EXISTS retention_fails ON "AuditEvent"`,
+        );
+        await prisma.$executeRawUnsafe(
+          `DROP FUNCTION IF EXISTS retention_fails()`,
+        );
+      }
+    });
   },
 );
+
+/** Until another session waits for a lock on a StockKey row it selects FOR UPDATE. */
+async function waitForKeyLock() {
+  for (let poll = 0; poll < 200; poll++) {
+    const [row] = await prisma.$queryRaw<{ waiting: number }[]>`
+      SELECT count(*)::int AS waiting FROM pg_stat_activity
+      WHERE datname = current_database() AND pid <> pg_backend_pid()
+        AND wait_event_type = 'Lock' AND query LIKE '%FROM "StockKey"%FOR UPDATE%'`;
+    if (row?.waiting) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Retention never waited for the key");
+}

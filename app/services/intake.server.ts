@@ -24,8 +24,50 @@ type Tx = Prisma.TransactionClient;
  * hashes and needs no call to Shopify. Nothing here reads Shopify or queues a job.
  */
 export const INTAKE_BATCH = 25;
-/** An event that fails alone this often is set FAILED rather than retried forever. */
+/**
+ * An event that fails alone this often is set FAILED rather than retried forever. Only
+ * its own errors count, the kind that repeat the same way; the database's do not.
+ */
 const MAX_INTAKE_ATTEMPTS = 5;
+/** Prisma's codes for a database that is unreachable, busy or out of connections. */
+const PASSING_PRISMA_CODES = new Set([
+  "P1001",
+  "P1002",
+  "P1008",
+  "P1017",
+  "P2024",
+  "P2028",
+  "P2034",
+  "P2037",
+]);
+/**
+ * SQLSTATEs that pass with time: connection loss (08), serialization failure, deadlock,
+ * too many connections, lock not available, statement timeout, and a server shutting
+ * down or starting.
+ */
+const PASSING_SQLSTATES =
+  /^(08[0-9A-Z]{3}|40001|40P01|53300|55P03|57014|57P0[123])$/;
+
+/**
+ * Whether an error is the database's rather than the event's. A raw query's failure
+ * carries its SQLSTATE in `meta.code` (P2010); any other query's carries it only in the
+ * message of an unknown request error.
+ */
+export function isInfrastructureError(error: unknown) {
+  if (error instanceof Prisma.PrismaClientInitializationError) return true;
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    if (PASSING_PRISMA_CODES.has(error.code)) return true;
+    const state = (error.meta as { code?: unknown } | undefined)?.code;
+    return typeof state === "string" && PASSING_SQLSTATES.test(state);
+  }
+  if (error instanceof Prisma.PrismaClientUnknownRequestError) {
+    const state = /PostgresError \{ code: "([0-9A-Z]{5})"/.exec(
+      error.message,
+    )?.[1];
+    return !!state && PASSING_SQLSTATES.test(state);
+  }
+  return false;
+}
 /** Debounce of a dirty product: 5 s after the latest delivery, at most 60 s after the first. */
 const DIRTY_SETTLE_MS = 5_000;
 const DIRTY_CAP_MS = 60_000;
@@ -544,6 +586,15 @@ async function intakeOneByOne(limit: number) {
       });
       if (done) count++;
     } catch (error) {
+      // The database failing, not the event: it stays RECEIVED with no attempt used, and
+      // the error ends this pass, so the worker's dependency backoff waits it out.
+      if (isInfrastructureError(error)) {
+        logger.warn(
+          { eventId: id, code: "INTAKE_DEFERRED" },
+          "Webhook intake waits for the database",
+        );
+        throw error;
+      }
       const message =
         error instanceof Error ? error.message.slice(0, 500) : "UNKNOWN";
       const failed = await prisma.webhookEvent.updateManyAndReturn({

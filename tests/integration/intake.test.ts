@@ -535,6 +535,64 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("intake", () => {
       }
     });
 
+    it("uses no attempt while the database fails an event for a passing reason, and lets the error pause the loop", async () => {
+      const f = await syncingPair();
+      const { productA } = await linkedProduct(f);
+      await drainIntake();
+      const blip = randomUUID();
+      const raise = (code: string) =>
+        prisma.$executeRawUnsafe(`
+          CREATE OR REPLACE FUNCTION intake_blip() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW."deliveryId" = '${blip}' AND NEW.status IN ('PROCESSED', 'IGNORED') THEN
+              RAISE EXCEPTION 'database blip' USING ERRCODE = '${code}';
+            END IF;
+            RETURN NEW;
+          END $$`);
+      await raise("40001");
+      await prisma.$executeRawUnsafe(
+        `CREATE TRIGGER intake_blip BEFORE UPDATE ON "WebhookEvent" FOR EACH ROW EXECUTE FUNCTION intake_blip()`,
+      );
+      try {
+        const stored = await prisma.webhookEvent.create({
+          data: {
+            shopDomain: f.a,
+            deliveryId: blip,
+            topic: "PRODUCTS_UPDATE",
+            resourceId: productA,
+          },
+        });
+        // Serialization failure, deadlock, lock not available and statement timeout,
+        // each more often than the attempt limit: in the batch, then alone.
+        for (const code of ["40001", "40P01", "55P03", "57014"]) {
+          await raise(code);
+          for (let i = 0; i < 6; i++)
+            await expect(runIntakeOnce(), code).rejects.toThrow();
+        }
+        await expect(runStockOnce(`blip-${randomUUID()}`)).rejects.toThrow();
+        expect(await event(stored.id)).toMatchObject({
+          status: "RECEIVED",
+          attempts: 0,
+          lastError: null,
+        });
+        // Once the database is well, the event goes through as if nothing happened.
+        await prisma.$executeRawUnsafe(
+          `DROP TRIGGER IF EXISTS intake_blip ON "WebhookEvent"`,
+        );
+        await drainIntake();
+        expect(await event(stored.id)).toMatchObject({
+          status: "PROCESSED",
+          outcome: "DIRTY",
+          attempts: 1,
+        });
+      } finally {
+        await prisma.$executeRawUnsafe(
+          `DROP TRIGGER IF EXISTS intake_blip ON "WebhookEvent"`,
+        );
+        await prisma.$executeRawUnsafe(`DROP FUNCTION IF EXISTS intake_blip()`);
+      }
+    });
+
     it("turns a storm of 5,000 deliveries for 500 products into one dirty row each, with no job and no import", async () => {
       const f = await syncingPair();
       const links = [];

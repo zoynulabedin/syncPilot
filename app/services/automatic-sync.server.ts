@@ -101,14 +101,14 @@ async function configuration(policyId: string, db: Tx = prisma) {
     !context.connections.some((c) => c.shopDomain === policy.targetShopDomain)
   )
     throw new SyncError("TENANT_DENIED", "The approved store pair changed.");
-  const maps = await db.productMapping.findMany({
-    where: {
-      workspaceId: policy.workspaceId,
-      sourceShopDomain: policy.sourceShopDomain,
-      targetShopDomain: policy.targetShopDomain,
-    },
-    orderBy: { id: "asc" },
-  });
+  // Exactly the rows a run compares and writes: ACTIVE links in either orientation, read
+  // through their sides to face this policy. A row added, reversed, gone or no longer
+  // ACTIVE changes the fingerprint, which revokes or holds the consent. A consent over
+  // ACTIVE rows that all faced the policy keeps the fingerprint it was granted with.
+  const { mappings } = await import("./sync-engine.server");
+  const maps = (await mappings(policy, db)).products.sort((a, b) =>
+    (a.id ?? "") < (b.id ?? "") ? -1 : (a.id ?? "") > (b.id ?? "") ? 1 : 0,
+  );
   if (!maps.length || maps.some((m) => !m.verifiedAt))
     throw new SyncError(
       "MAPPING_MISSING",

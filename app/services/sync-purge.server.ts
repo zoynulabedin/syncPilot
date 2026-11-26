@@ -115,16 +115,63 @@ export async function purgeSyncRows(at?: Date) {
   return counts;
 }
 
+/** Keys one retention transaction checkpoints, so the locks it holds stay short. */
+const KEY_BATCH = 50;
+
+/**
+ * A CHECKPOINT restating each key's `agreed`, then the key's events older than the
+ * cutoff, under the keys' locks: keys by id, as everything that changes them takes them.
+ * Under Read Committed the lock waits for a stock update and reads the `agreed` it
+ * committed. A key another run cleaned meanwhile has no old events left and is skipped;
+ * a key that is gone gets no CHECKPOINT, but its old events still go.
+ */
+async function checkpointKeys(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  ids: string[],
+  cutoff: Date,
+) {
+  const keys = await tx.$queryRaw<{ id: string; agreed: number | null }[]>`
+    SELECT id, agreed FROM "StockKey" WHERE id IN (${Prisma.join(ids)})
+    ORDER BY id FOR UPDATE`;
+  const due = new Set(
+    (
+      await tx.$queryRaw<{ stockKeyId: string }[]>`
+        SELECT DISTINCT "stockKeyId" FROM "StockEvent"
+        WHERE "workspaceId" = ${workspaceId} AND "stockKeyId" IN (${Prisma.join(ids)})
+          AND "at" < ${cutoff}`
+    ).map((row) => row.stockKeyId),
+  );
+  await tx.stockEvent.createMany({
+    data: keys
+      .filter((key) => due.has(key.id))
+      .map((key) => ({
+        workspaceId,
+        stockKeyId: key.id,
+        kind: "CHECKPOINT",
+        agreedAfter: key.agreed,
+        source: "RETENTION",
+        note: `Restates agreed before events older than ${cutoff.toISOString()} were removed.`,
+      })),
+  });
+  return (
+    await tx.stockEvent.deleteMany({
+      where: { workspaceId, stockKeyId: { in: [...due] }, at: { lt: cutoff } },
+    })
+  ).count;
+}
+
 /**
  * Under a workspace's retention setting, the stock lane's history (WPAS-v2 section 7).
  * The stock log is kept at least 90 days, and a key's older events go only after a
  * CHECKPOINT that restates its `agreed`, so the nightly sum still adds up. Closed stock
  * writes go after 30 days and never under 48 hours; an open one never. A RETIRED key
- * goes after 90 days, only with no open write. Runs inside the workspace's retention
- * transaction, `batch` rows a kind.
+ * goes after 90 days, only with no open write. Runs after the workspace's retention
+ * transaction, `batch` rows a kind, and checkpoints keys in Read Committed transactions
+ * of their own, `KEY_BATCH` keys each: there a key's lock waits for the stock lane's
+ * update instead of failing, and holds the lane up for one batch only.
  */
 export async function cleanStockHistory(
-  tx: Prisma.TransactionClient,
   workspaceId: string,
   retentionDays: number,
   now: Date,
@@ -139,32 +186,26 @@ export async function cleanStockHistory(
   );
   const keyCutoff = before(now, Math.max(90, retentionDays));
   const counts: Record<string, number> = {};
-  const keys = await tx.$queryRaw<{ stockKeyId: string }[]>`
+  const keys = await prisma.$queryRaw<{ stockKeyId: string }[]>`
     SELECT DISTINCT e."stockKeyId" FROM "StockEvent" e
     WHERE e."workspaceId" = ${workspaceId} AND e."at" < ${eventCutoff}
     ORDER BY e."stockKeyId" LIMIT ${batch}`;
   counts.stockEvents = 0;
-  for (const { stockKeyId } of keys) {
-    const [key] = await tx.$queryRaw<{ agreed: number | null }[]>`
-      SELECT agreed FROM "StockKey" WHERE id = ${stockKeyId} FOR UPDATE`;
-    if (key)
-      await tx.stockEvent.create({
-        data: {
+  for (let at = 0; at < keys.length; at += KEY_BATCH)
+    counts.stockEvents += await prisma.$transaction(
+      (tx) =>
+        checkpointKeys(
+          tx,
           workspaceId,
-          stockKeyId,
-          kind: "CHECKPOINT",
-          agreedAfter: key.agreed,
-          source: "RETENTION",
-          note: `Restates agreed before events older than ${eventCutoff.toISOString()} were removed.`,
-        },
-      });
-    counts.stockEvents += (
-      await tx.stockEvent.deleteMany({
-        where: { workspaceId, stockKeyId, at: { lt: eventCutoff } },
-      })
-    ).count;
-  }
-  const ops = await tx.stockOp.findMany({
+          keys.slice(at, at + KEY_BATCH).map((row) => row.stockKeyId),
+          eventCutoff,
+        ),
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        timeout: 30_000,
+      },
+    );
+  const ops = await prisma.stockOp.findMany({
     where: {
       workspaceId,
       status: { notIn: ["SENT", "AMBIGUOUS"] },
@@ -177,14 +218,14 @@ export async function cleanStockHistory(
     take: batch,
   });
   counts.stockOps = (
-    await tx.stockOp.deleteMany({
+    await prisma.stockOp.deleteMany({
       where: {
         id: { in: ops.map((row) => row.id) },
         status: { notIn: ["SENT", "AMBIGUOUS"] },
       },
     })
   ).count;
-  const retired = await tx.$queryRaw<{ id: string }[]>`
+  const retired = await prisma.$queryRaw<{ id: string }[]>`
     SELECT k.id FROM "StockKey" k
     WHERE k."workspaceId" = ${workspaceId} AND k.state = 'RETIRED'
       AND NOT EXISTS (SELECT 1 FROM "StockKeySide" s WHERE s."stockKeyId" = k.id
@@ -193,7 +234,7 @@ export async function cleanStockHistory(
         AND o.status IN ('SENT','AMBIGUOUS'))
     ORDER BY k.id LIMIT ${batch}`;
   counts.retiredKeys = (
-    await tx.stockKey.deleteMany({
+    await prisma.stockKey.deleteMany({
       where: { id: { in: retired.map((row) => row.id) }, state: "RETIRED" },
     })
   ).count;

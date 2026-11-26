@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../db.server";
 import { databaseNow } from "./database-clock.server";
+import { logger, safeError } from "./logger.server";
 import { cleanStockHistory } from "./sync-purge.server";
 
 const batch = 500;
@@ -10,7 +11,7 @@ const window = { take: batch, select: { id: true } } as const;
 /** Bounded daily cleanup; owner consent is persisted and rechecked inside the transaction. */
 export async function cleanWorkspaceHistory(workspaceId: string, at?: Date) {
   const now = at ?? (await databaseNow());
-  return prisma.$transaction(
+  const done = await prisma.$transaction(
     async (tx) => {
       const lock = await tx.$queryRaw<
         { locked: boolean }[]
@@ -143,16 +144,6 @@ export async function cleanWorkspaceHistory(workspaceId: string, at?: Date) {
           },
         })
       ).count;
-      Object.assign(
-        counts,
-        await cleanStockHistory(
-          tx,
-          workspaceId,
-          workspace.retentionDays,
-          now,
-          batch,
-        ),
-      );
       await tx.workspace.update({
         where: { id: workspaceId },
         data: { lastRetentionAt: now },
@@ -167,12 +158,19 @@ export async function cleanWorkspaceHistory(workspaceId: string, at?: Date) {
           details: { cutoff: cutoff.toISOString(), counts, batchLimit: batch },
         },
       });
-      return counts;
+      return { counts, retentionDays: workspace.retentionDays };
     },
     {
       isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
       timeout: 30_000,
     },
+  );
+  if (!done) return null;
+  // The stock lane's history goes after, in short transactions of its own: its key locks
+  // here would roll this whole run back whenever a sale moved a key (section 7).
+  return Object.assign(
+    done.counts,
+    await cleanStockHistory(workspaceId, done.retentionDays, now, batch),
   );
 }
 
@@ -209,6 +207,18 @@ export async function cleanHistory(at?: Date) {
     select: { id: true },
   });
   for (const workspace of workspaces)
-    await cleanWorkspaceHistory(workspace.id, at);
+    try {
+      await cleanWorkspaceHistory(workspace.id, at);
+    } catch (error) {
+      // One workspace failing must not hold back the ones after it. It stays due.
+      logger.error(
+        {
+          workspaceId: workspace.id,
+          code: "RETENTION_FAILED",
+          err: safeError(error),
+        },
+        "Workspace retention failed; the other workspaces continue",
+      );
+    }
   return workspaces.length;
 }
