@@ -10,6 +10,7 @@ import {
   type WriteIntent,
 } from "@prisma/client";
 import prisma from "../db.server";
+import { tokenPosition, type CopyRecord } from "../domain/first-copy";
 import type { GuardCounts } from "../domain/guard-limits";
 import {
   decide,
@@ -241,7 +242,7 @@ const baseMediaLink = (row: VariantMapping, side: Side) => {
   return value === undefined ? undefined : typeof value === "string" ? value : null;
 };
 /** The variant field mediaLinkId (5.4 Base), merged into baseA or baseB, never replacing it. */
-async function setVariantBase(
+export async function setVariantBase(
   tx: Tx,
   id: string,
   side: Side,
@@ -2099,6 +2100,33 @@ async function pairOf(link: ProductMapping) {
 }
 
 /**
+ * A copy's image at READY (5.2 step g and i): the row step g paired by position, while
+ * the image was processing, is checked by the filename token in its URL, or by width
+ * and height when the URL has none, against the origin image the COPY intent sent.
+ * True when they do not match. A row no copy made is never checked here.
+ */
+async function copyPairingDiffers(
+  link: ProductMapping,
+  row: MediaLink,
+  side: Side,
+  node: MediaNode,
+) {
+  const intent = await prisma.writeIntent.findFirst({
+    where: { productMappingId: link.id, kind: "COPY", status: "APPLIED", side },
+    orderBy: { startedAt: "desc" },
+  });
+  const record = (intent?.sent as { record?: Pick<CopyRecord, "images"> } | null)?.record;
+  const originGid = gidOf(row, otherSide(side));
+  const origin = record?.images?.find((image) => image.originId === originGid);
+  if (!origin) return false;
+  const token = tokenPosition(node.image?.url, link.linkKey);
+  return token !== null
+    ? token !== origin.position
+    : origin.width !== (node.image?.width ?? null) ||
+        origin.height !== (node.image?.height ?? null);
+}
+
+/**
  * MEDIA_FOLLOWUP for an image a pass added or replaced (5.2 step 6 i, for passes): one
  * SyncPilotMediaStatus read per run, then the job reschedules itself with backoff, so
  * it never holds the worker. READY: the row is ACTIVE with its stamp, and the product
@@ -2178,6 +2206,26 @@ export async function runPassMediaFollowup(
     !!payload.was &&
     (node.image?.url ?? null) === payload.was.url &&
     sameStamp(stampOf({ ...node, mediaContentType: "IMAGE" }), payload.was.stamp);
+  if (isReady(node) && !old && (await copyPairingDiffers(link, row, payload.side, node))) {
+    // A copy's image that is not the one it was paired with: MEDIA_PAIRING, which
+    // Needs a look resolves (Pair by position, Skip). The product stays ACTIVE.
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.mediaLink.updateMany({
+        where: { id: row.id, state: "ADDING" },
+        data: { state: "FAILED", lastErrorCode: "MEDIA_PAIRING" },
+      });
+      if (!count) return;
+      await openConflict(tx, {
+        workspaceId: link.workspaceId,
+        jobId: job.id,
+        code: "MEDIA_PAIRING",
+        linkId: link.id,
+        field: row.id,
+        details: { mediaLink: row.id, side: payload.side, gid: payload.gid },
+      });
+    });
+    return;
+  }
   if (isReady(node) && !old) {
     await prisma.$transaction(async (tx) => {
       const { count } = await tx.mediaLink.updateMany({

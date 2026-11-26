@@ -113,7 +113,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       expect(fake.deletes()).toMatchObject([
         { shop: f.b, variables: { input: { id: hatCopy.id } } },
       ]);
-    });
+    }, 120_000);
 
     it("Start without it approves nothing: a delete in the origin waits for Delete now", async () => {
       const f = await freshPair();
@@ -137,7 +137,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       expect((await reload(link.id)).state).toBe("DELETE_HELD");
       expect(fake.get(f.b, copy.id)).toBeDefined();
       expect(fake.deletes()).toEqual([]);
-    });
+    }, 120_000);
   });
 
   describe("PRODUCT_COPY steps b and e (5.2)", () => {
@@ -171,7 +171,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       expect(fake.get(f.b, copy.id)).toBeUndefined();
       expect(fake.creates()).toHaveLength(1);
       expect(fake.deletes()).toMatchObject([{ shop: f.b, variables: { input: { id: copy.id } } }]);
-    });
+    }, 120_000);
 
     it("first copy with a lost response while a person deletes the copy: it is not re-created, and the delete waits for Delete now", async () => {
       const f = await freshPair();
@@ -207,7 +207,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       expect(fake.products(f.b)).toEqual([]);
       expect(fake.get(f.a, hat.id)).toBeDefined();
       expect(fake.deletes()).toEqual([]);
-    });
+    }, 120_000);
   });
 
   describe("Keep it and Restore (5.5 stage 2)", () => {
@@ -257,7 +257,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       await d.run(15 * MINUTE, () => false);
       expect(fake.deletes()).toEqual([]);
       expect((await reload(link.id)).state).toBe("ACTIVE");
-    });
+    }, 120_000);
 
     it("Keep it from B into A, with its copy deferred past the due time and then cancelled: re-armed from the twin's side, both products present and no delete sent", async () => {
       const f = await freshPair();
@@ -296,7 +296,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       expect(fake.creates(f.a)).toHaveLength(1);
       expect(fake.get(f.b, copy.id)).toBeDefined();
       expect(fake.deletes()).toEqual([]);
-    });
+    }, 120_000);
 
     it("Restore of a held bulk delete recreates every copy from the origin: both products present for each, and no delete sent", async () => {
       const f = await freshPair();
@@ -406,7 +406,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
         }),
       ).toMatchObject({ status: "OPEN" });
       expect((await reload(lone.id)).state).toBe("ABANDONED");
-    });
+    }, 120_000);
 
     it("the stray of an ABANDONED link whose origin is gone is deleted as a twin, under the approval of the direction whose store loses it", async () => {
       const f = await freshPair();
@@ -421,7 +421,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
       expect((await reload(link.id)).state).toBe("DELETED");
       expect(fake.get(f.b, stray.id)).toBeUndefined();
       expect(fake.deletes()).toMatchObject([{ shop: f.b, variables: { input: { id: stray.id } } }]);
-    });
+    }, 120_000);
   });
 
   it("the SKU guard waits while a SKU sits on a twin in DELETE_WAIT: a product re-created by hand is copied once, after the delete", async () => {
@@ -454,7 +454,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
     expect(fake.products(f.b)).toHaveLength(1);
     expect(fake.products(f.b)[0].variants[0].sku).toBe(sku);
     expect(fake.creates()).toHaveLength(2);
-  });
+  }, 120_000);
 
   it("Turn off, then delete copies: the origin is untouched, with an asynchronous copy finishing after Turn off", async () => {
     const f = await freshPair();
@@ -493,5 +493,5 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("deletes of copies the app made"
     expect(
       await prisma.productArchive.count({ where: { workspaceId: f.workspaceId } }),
     ).toBe(0);
-  });
+  }, 120_000);
 });

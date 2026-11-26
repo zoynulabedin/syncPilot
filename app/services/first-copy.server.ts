@@ -10,7 +10,6 @@ import {
 } from "@prisma/client";
 import prisma from "../db.server";
 import {
-  MEDIA_STATUS_QUERY,
   NEW_PRODUCT_CLASSIFY_QUERY,
   PRODUCT_BY_PAIR_ID_QUERY,
   PRODUCT_OPERATION_QUERY,
@@ -29,7 +28,6 @@ import {
   skuQuery,
   skusOf,
   skuVerdict,
-  tokenPosition,
   type CopyImage,
   type CopyRecord,
   type CreateRequest,
@@ -89,10 +87,10 @@ import {
   feedDoneAt,
   publishLinkWhenDone,
   triggerPayload,
-  windowTrigger,
 } from "./copy-publish.server";
 import { databaseNow } from "./database-clock.server";
 import { deleteSeen } from "./delete-flow.server";
+import { queueFollowup, setVariantBase } from "./image-pass.server";
 import { endJobWith, rescheduleJob } from "./job-steps.server";
 import {
   linkProductSides,
@@ -1610,6 +1608,7 @@ async function commitCopy(
         adopted: !input.response,
       });
       const adding = await linkCopyImages(tx, ctx, link, record, images, now);
+      await linkCopyVariantImages(tx, ctx, link, record);
       await releaseClaims(tx, link.id);
       await saveCopySnapshots(tx, ctx, input.targetGid, fields, tags, updatedAt, variants);
       // Deliveries for the copy that arrived before its GID was known belong to the link.
@@ -1641,23 +1640,15 @@ async function commitCopy(
       // keys are done (4.4 Publishing).
       if (opened === 0)
         await publishLinkWhenDone(tx, link.id, now, { trigger: ctx.trigger });
-      if (adding)
-        await queueJob(tx, {
-          idempotencyKey: jobKeys.media(link.id, link.copyRound),
-          workspaceId: link.workspaceId,
-          operation: "MEDIA_FOLLOWUP",
-          sourceShop: pair.sourceShop,
-          targetShop: pair.targetShop,
-          lane: ctx.job.lane,
-          linkId: link.id,
-          payload: {
-            ...triggerPayload(ctx.trigger),
-            round: link.copyRound,
-            startedAt: now.toISOString(),
-          },
-          availableAt: new Date(now.getTime() + 5_000),
-        });
-      return { opened, adding };
+      // Each image still processing is polled on its own (package 6's MEDIA_FOLLOWUP,
+      // 5.2 step i), carrying its row, so re-arm never doubles a poll.
+      for (const row of adding)
+        await queueFollowup(
+          tx,
+          { link, pair, rowId: row.id, side: to, gid: row.gid, trigger: ctx.trigger },
+          now,
+        );
+      return { opened, adding: adding.length };
     },
     { timeout: 30_000 },
   );
@@ -1826,7 +1817,9 @@ async function linkCopyVariants(
  * The copy's MediaLink rows: paired by the filename token in `image.url` when the copy's
  * image is READY, falling back to position plus width and height; ADDING otherwise,
  * which MEDIA_FOLLOWUP confirms. A mismatch holds MEDIA_PAIRING. Video and 3D on the
- * origin are SKIPPED, listed and never copied. Returns whether any row is ADDING.
+ * origin are SKIPPED, listed and never copied. Rows follow package 6's conventions: the
+ * stamp {width, height, fileSize} at READY only, and an alt base of "" for none.
+ * Returns the ADDING rows, each with the copy's image GID.
  */
 async function linkCopyImages(
   tx: Tx,
@@ -1846,7 +1839,7 @@ async function linkCopyImages(
     ? pairImages(record.images, ready, link.linkKey)
     : { pairs: [], mismatched: [] };
   const paired = new Map(byToken.pairs.map((p) => [p.origin.position, p.copy]));
-  let adding = false;
+  const adding: { id: string; gid: string }[] = [];
   const existing = await tx.mediaLink.findMany({
     where: { productMappingId: link.id },
   });
@@ -1863,8 +1856,8 @@ async function linkCopyImages(
     const data = {
       [gid(from)]: origin.originId,
       [gid(to)]: copy.id,
-      [alt(from)]: origin.alt,
-      [alt(to)]: copy.alt ?? origin.alt,
+      [alt(from)]: origin.alt ?? "",
+      [alt(to)]: copy.alt ?? origin.alt ?? "",
       [stamp(from)]:
         origin.width !== null
           ? json({ width: origin.width, height: origin.height, fileSize: origin.fileSize })
@@ -1876,20 +1869,19 @@ async function linkCopyImages(
       mediaType: "IMAGE",
       lastErrorCode: null,
     };
-    if (!isReady) adding = true;
     const own = existing.find((row) => row[gid(from)] === origin.originId);
-    if (own)
-      await tx.mediaLink.update({
-        where: { id: own.id },
-        data: data as Prisma.MediaLinkUncheckedUpdateInput,
-      });
-    else
-      await tx.mediaLink.create({
-        data: {
-          productMappingId: link.id,
-          ...data,
-        } as Prisma.MediaLinkUncheckedCreateInput,
-      });
+    const saved = own
+      ? await tx.mediaLink.update({
+          where: { id: own.id },
+          data: data as Prisma.MediaLinkUncheckedUpdateInput,
+        })
+      : await tx.mediaLink.create({
+          data: {
+            productMappingId: link.id,
+            ...data,
+          } as Prisma.MediaLinkUncheckedCreateInput,
+        });
+    if (!isReady) adding.push({ id: saved.id, gid: copy.id });
   }
   for (const image of byToken.mismatched)
     await openRow(tx, {
@@ -1900,6 +1892,43 @@ async function linkCopyImages(
       details: { link: link.id, side: to, media: image.id },
     });
   return adding;
+}
+
+/**
+ * Each copied variant's image (5.4 Base `mediaLinkId`), on both sides of its row, merged
+ * into the VariantBase as package 6 does: the MediaLink row of the origin image the
+ * variant shows, which the create sent as the variant's file; null when it shows none,
+ * or one not READY and so not sent, which the first pass after READY treats as new.
+ */
+async function linkCopyVariantImages(
+  tx: Tx,
+  ctx: CopyContext,
+  link: ProductMapping,
+  record: CopyRecord,
+) {
+  const { pair, from } = ctx;
+  const rows = await tx.mediaLink.findMany({ where: { productMappingId: link.id } });
+  const byOrigin = new Map(
+    rows.map((row) => [from === "A" ? row.gidA : row.gidB, row.id] as const),
+  );
+  const variants = await tx.variantMapping.findMany({
+    where: { productMappingId: link.id, state: "ACTIVE" },
+  });
+  for (const origin of record.variants) {
+    const row = variants.find((v) =>
+      from === "A"
+        ? v.sourceShopDomain === pair.sourceShop
+          ? v.sourceVariantGid === origin.originId
+          : v.targetVariantGid === origin.originId
+        : v.sourceShopDomain === pair.sourceShop
+          ? v.targetVariantGid === origin.originId
+          : v.sourceVariantGid === origin.originId,
+    );
+    if (!row) continue;
+    const value = origin.mediaId ? (byOrigin.get(origin.mediaId) ?? null) : null;
+    await setVariantBase(tx, row.id, "A", value);
+    await setVariantBase(tx, row.id, "B", value);
+  }
 }
 
 async function saveCopySnapshots(
@@ -2274,136 +2303,9 @@ async function liftDraft(
 }
 
 // ---- MEDIA_FOLLOWUP (5.2 i) ----
-
-/**
- * Polls the copy's images with backoff for up to 30 minutes, rescheduling itself rather
- * than holding the worker. READY confirms the pairing by the filename token and stores
- * the content stamp; FAILED keeps Shopify's code; neither after 30 minutes is FAILED
- * with TIMEOUT and a MEDIA_FAILED row. The product stays ACTIVE.
- */
-async function runMediaFollowup(
-  job: SyncJob,
-  renew: () => Promise<void>,
-  workerId: string,
-): Promise<void | typeof STOPPED> {
-  if (!job.linkId) return;
-  const payload = asObject(job.payload);
-  const link = await prisma.productMapping.findFirst({
-    where: { id: job.linkId, workspaceId: job.workspaceId },
-  });
-  if (!link || link.state !== "ACTIVE") return;
-  const found = await pairOfLink(link);
-  if (!found) return;
-  const { pair } = found;
-  const copySide = otherSide((link.originSide as Side | null) ?? "A");
-  const gidKey = copySide === "A" ? "gidA" : "gidB";
-  const stampKey = copySide === "A" ? "stampA" : "stampB";
-  const originKey = copySide === "A" ? "gidB" : "gidA";
-  const rows = await prisma.mediaLink.findMany({
-    where: { productMappingId: link.id, state: "ADDING" },
-  });
-  if (!rows.length) return;
-  const intent = await prisma.writeIntent.findFirst({
-    where: { productMappingId: link.id, kind: "COPY", status: "APPLIED" },
-    orderBy: { startedAt: "desc" },
-  });
-  const positions = new Map(
-    (intent ? sentOf(intent).record.images : []).map((image) => [
-      image.originId,
-      image,
-    ]),
-  );
-  const ids = rows
-    .map((row) => row[gidKey])
-    .filter((id): id is string => !!id);
-  type Node = {
-    id: string;
-    status?: string | null;
-    alt?: string | null;
-    mediaErrors?: { code: string }[] | null;
-    image?: { url: string; width?: number | null; height?: number | null } | null;
-    originalSource?: { fileSize?: number | null } | null;
-  } | null;
-  const nodes = new Map<string, Node>();
-  for (let at = 0; at < ids.length; at += 50) {
-    const batch = ids.slice(at, at + 50);
-    const body = await shopifyRequest<{ nodes: Node[] }>(
-      shopOfSide(pair, copySide),
-      MEDIA_STATUS_QUERY,
-      { ids: batch },
-    );
-    batch.forEach((id, index) => nodes.set(id, body.nodes?.[index] ?? null));
-  }
-  await renew();
-  const now = await databaseNow();
-  const startedAt = Date.parse(String(payload.startedAt ?? "")) || now.getTime();
-  const timedOut = now.getTime() - startedAt >= MEDIA_TIMEOUT_MS;
-  let waiting = 0;
-  await prisma.$transaction(async (tx) => {
-    for (const row of rows) {
-      const node = nodes.get(row[gidKey] ?? "") ?? null;
-      const origin = row[originKey] ? positions.get(row[originKey]!) : undefined;
-      const fail = async (code: string, open: string) => {
-        await tx.mediaLink.update({
-          where: { id: row.id },
-          data: { state: "FAILED", lastErrorCode: code },
-        });
-        await openRow(tx, {
-          workspaceId: link.workspaceId,
-          code: open,
-          resourceId: link.id,
-          jobId: job.id,
-          details: { link: link.id, media: row.id, code },
-        });
-      };
-      if (!node) {
-        await fail("GONE", "MEDIA_FAILED");
-        continue;
-      }
-      if (node.status === "READY" && node.image?.url) {
-        const token = tokenPosition(node.image.url, link.linkKey);
-        const matches =
-          !origin ||
-          (token !== null
-            ? token === origin.position
-            : origin.width === (node.image.width ?? null) &&
-              origin.height === (node.image.height ?? null));
-        if (!matches) {
-          await fail("MEDIA_PAIRING", "MEDIA_PAIRING");
-          continue;
-        }
-        await tx.mediaLink.update({
-          where: { id: row.id },
-          data: {
-            state: "ACTIVE",
-            [stampKey]: json({
-              width: node.image.width ?? null,
-              height: node.image.height ?? null,
-              fileSize: node.originalSource?.fileSize ?? null,
-            }),
-          },
-        });
-        continue;
-      }
-      if (node.status === "FAILED") {
-        await fail(node.mediaErrors?.[0]?.code ?? "FAILED", "MEDIA_FAILED");
-        continue;
-      }
-      if (timedOut) await fail("TIMEOUT", "MEDIA_FAILED");
-      else waiting++;
-    }
-  });
-  if (!waiting) return;
-  const polls = typeof payload.polls === "number" ? payload.polls : 0;
-  return rescheduleJob(
-    job,
-    workerId,
-    Math.min(60_000, 5_000 * 2 ** polls),
-    "MEDIA_PROCESSING",
-    { polls: polls + 1 },
-  );
-}
-jobHandlers.MEDIA_FOLLOWUP = runMediaFollowup;
+// One handler for copies and passes: package 6's runPassMediaFollowup (image-pass
+// .server.ts), registered by product-pass.server.ts. Step g queues one poll per ADDING
+// row through queueFollowup, and the poll checks a copy's pairing at READY.
 
 // ---- FIRST_COPY_FEED (5.2 step 5) ----
 
@@ -3084,56 +2986,8 @@ export async function rearmCopies(now: Date) {
     await prisma.$transaction((tx) => queueFeed(tx, run, now));
     rearmed++;
   }
-  const adding = await prisma.mediaLink.findMany({
-    where: { state: "ADDING" },
-    select: { productMappingId: true },
-    distinct: ["productMappingId"],
-    take: 500,
-  });
-  for (const { productMappingId } of adding) {
-    if (
-      await prisma.syncJob.count({
-        where: {
-          linkId: productMappingId,
-          operation: "MEDIA_FOLLOWUP",
-          status: { in: live },
-        },
-      })
-    )
-      continue;
-    const link = await prisma.productMapping.findUnique({
-      where: { id: productMappingId },
-    });
-    if (!link || link.state !== "ACTIVE") continue;
-    const found = await pairOfLink(link);
-    if (!found) continue;
-    await prisma.$transaction(async (tx) => {
-      const last = await tx.syncJob.findFirst({
-        where: { linkId: link.id, operation: "MEDIA_FOLLOWUP" },
-        orderBy: { createdAt: "desc" },
-      });
-      const requeue =
-        last && (last.status === "CANCELLED" || last.status === "DEAD_LETTER");
-      await queueJob(tx, {
-        idempotencyKey: requeue
-          ? last.idempotencyKey!
-          : jobKeys.media(link.id, `${link.copyRound}:${now.getTime()}`),
-        workspaceId: link.workspaceId,
-        operation: "MEDIA_FOLLOWUP",
-        sourceShop: found.pair.sourceShop,
-        targetShop: found.pair.targetShop,
-        lane: LANES.LIVE,
-        linkId: link.id,
-        payload: {
-          ...(await windowPayload(tx, found.automation, now)),
-          round: link.copyRound,
-          startedAt: now.toISOString(),
-        },
-        availableAt: now,
-      });
-    });
-    rearmed++;
-  }
+  // An ADDING image with no live poll is package 6's to re-arm (rearmMediaFollowups),
+  // by row, so a copy's polls are never doubled.
   const publishes = await prisma.syncJob.findMany({
     where: { operation: "PRODUCT_PUBLISH", status: "CANCELLED" },
     take: 200,
@@ -3147,9 +3001,6 @@ export async function rearmCopies(now: Date) {
     rearmed++;
   }
   return rearmed;
-}
-async function windowPayload(tx: Tx, automation: PairAutomation, now: Date) {
-  return triggerPayload(await windowTrigger(tx, automation, now));
 }
 
 /** Queues (or requeues) the run's feed, carrying trigger owner and the run's start. */

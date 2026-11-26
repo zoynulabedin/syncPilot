@@ -81,22 +81,8 @@ export const PREVIEW_PRODUCTS_QUERY = `#graphql
 
 // ---- product reads ----
 
-export const MEDIA_STATUS_QUERY = `#graphql
-  query SyncPilotMediaStatus($ids: [ID!]!) {
-    nodes(ids: $ids) {
-      id
-      ... on MediaImage {
-        alt
-        status
-        fileStatus
-        mediaErrors { code details message }
-        fileErrors { code details message }
-        image { url width height }
-        originalSource { fileSize }
-      }
-    }
-  }
-`;
+// SyncPilotMediaStatus is one document, package 6's MEDIA_STATUS_QUERY in
+// product-operations.ts, read by the one MEDIA_FOLLOWUP handler for copies and passes.
 
 export const PRODUCT_BY_PAIR_ID_QUERY = `#graphql
   query SyncPilotProductByPairId($identifier: ProductIdentifierInput!) {

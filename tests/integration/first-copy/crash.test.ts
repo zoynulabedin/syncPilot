@@ -29,7 +29,8 @@ vi.mock("../../../app/services/shopify-client.server", async () => {
  * each effect boundary of a copy, under each of three create outcomes. A crash leaves
  * what it leaves (the job RUNNING under a lease that lapses); a later worker recovers
  * the lease, and the stores must end with one copy, its stock equal, every intent
- * closed, and no create sent twice that a lookup by custom ID could have found.
+ * closed, no create sent twice that a lookup by custom ID could have found, and its two
+ * images (package 6) each copied once with its row ACTIVE and no poll left behind.
  */
 const POINTS = ["claims-committed", "sent-marked", "response", "committed"] as const;
 const OUTCOMES = ["landed", "lostResponse", "lostRequest"] as const;
@@ -55,7 +56,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
         it(`a crash at ${point}, the create ${outcome}`, async () => {
           const f = await freshPair();
           const d = new Driver(f, clock);
-          const hat = fake.product(f.a, { variants: [{ stock: 6 }] });
+          const hat = fake.product(f.a, { variants: [{ stock: 6 }], images: 2 });
           if (outcome !== "landed") fake.createFaults.push({ kind: outcome });
           let crashed = false;
           copyHooks.effect = (at) => {
@@ -102,6 +103,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)(
             }),
           ).toBe(0);
           expect(fake.creates()).toHaveLength(outcome === "lostRequest" ? 2 : 1);
+          // The images: each copied once, its row ACTIVE, no poll still waiting.
+          await d.run(10 * 60_000, async () =>
+            (await prisma.mediaLink.count({ where: { productMappingId: link.id, state: "ACTIVE" } })) === 2,
+          );
+          expect(copy.media).toHaveLength(2);
+          expect(
+            (await prisma.mediaLink.findMany({ where: { productMappingId: link.id } })).map((r) => r.state),
+          ).toEqual(["ACTIVE", "ACTIVE"]);
+          expect(
+            await prisma.syncJob.count({
+              where: { linkId: link.id, operation: "MEDIA_FOLLOWUP", status: { in: ["PENDING", "RETRY", "RUNNING"] } },
+            }),
+          ).toBe(0);
         });
   },
 );

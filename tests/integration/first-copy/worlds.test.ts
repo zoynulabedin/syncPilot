@@ -27,10 +27,25 @@ vi.mock("../../../app/services/shopify-client.server", async () => {
  * Random worlds, the first-copy profiles (section 13): seeded, 10 in the integration
  * run and 200 behind TEST_FULL=1. Each world copies a few products of random shape and
  * stock into an empty store while creates are lost and sales land, then sells in both
- * stores. The invariants: one copy per product, every link ACTIVE, and both stores
- * showing the true number for every variant.
+ * stores. Products carry up to three images, one of them sometimes shown by a variant
+ * (package 6). The invariants: one copy per product, every link ACTIVE, both stores
+ * showing the true number for every variant, every image copied once and its row ACTIVE
+ * with equal stamps, and no image or variant written back to the origin.
  */
 const WORLDS = process.env.TEST_FULL ? 200 : 10;
+/** The writes no world's origin store may receive: variants and images (packages 5, 6). */
+const WRITES = new Set([
+  "SyncPilotVariantsUpdate",
+  "SyncPilotVariantsCreate",
+  "SyncPilotVariantsDelete",
+  "SyncPilotStructureRewrite",
+  "SyncPilotVariantMediaAttach",
+  "SyncPilotVariantMediaDetach",
+  "SyncPilotFileReferences",
+  "SyncPilotFileDelete",
+  "SyncPilotReorderMedia",
+  "SyncPilotStagedUpload",
+]);
 function random(seed: number) {
   let state = seed >>> 0;
   return () => {
@@ -68,7 +83,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("random worlds, first copy", () 
         const variants = Array.from({ length: 1 + pick(3) }, () => ({
           stock: pick(40),
         }));
-        const product = fake.product(f.a, { variants });
+        const product = fake.product(f.a, { variants, images: pick(4) });
+        if (product.media.length && next() < 0.5)
+          product.variants[0].mediaId = product.media[pick(product.media.length)].id;
         products.push(product);
         product.variants.forEach((v, i) => truth.set(v.item, variants[i].stock));
       }
@@ -125,6 +142,25 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("random worlds, first copy", () 
             broken.push(`${variant.item}: A ${a}, B ${b}, truth ${want}`);
         });
       }
+      for (const product of products) {
+        const link = await linkOf(f, product.id);
+        const copy = await copyOf(f, product.id);
+        const rows = await prisma.mediaLink.findMany({ where: { productMappingId: link.id } });
+        if (copy && copy.media.length !== product.media.length)
+          broken.push(`${product.id}: ${copy.media.length} of ${product.media.length} images`);
+        if (rows.length !== product.media.length || rows.some((row) => row.state !== "ACTIVE"))
+          broken.push(`${product.id}: image rows ${rows.map((row) => row.state).join(",")}`);
+        for (const row of rows)
+          if (JSON.stringify(row.stampA) !== JSON.stringify(row.stampB))
+            broken.push(`${row.id}: stamps differ`);
+      }
+      const written = fake.catalogCalls.filter(
+        (call) =>
+          call.shop === f.a &&
+          (WRITES.has(call.operation) ||
+            (call.operation === "SyncPilotProductFields" && Array.isArray(call.variables.media))),
+      );
+      if (written.length) broken.push(`written back to A: ${written.map((c) => c.operation).join(",")}`);
       expect(broken).toEqual([]);
       // A world runs for minutes of simulated time; one that outlived its test would
       // keep driving the loops into the next world.

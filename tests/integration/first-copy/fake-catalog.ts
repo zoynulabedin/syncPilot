@@ -22,7 +22,9 @@ import { FakeShopify as StockFake } from "../two-store/fake-shopify";
  * Package 7's delete and the twin's levels at every location are answered too, so the
  * delete flow runs against copies the app made, and package 5's three variant mutations,
  * so passes run on copied products; a person adds, edits and removes variants with
- * addVariant, editVariant and removeVariant.
+ * addVariant, editVariant and removeVariant. Package 6's image add (productUpdate with
+ * media) is answered too: the image is PROCESSING until polled, with the stamp of the
+ * picture its URL names.
  */
 export type CatVariant = {
   id: string;
@@ -959,10 +961,33 @@ export class CatalogFake extends StockFake {
           return { productUpdate: { product: null, userErrors: [{ field: ["id"], message: "Product does not exist" }] } };
         for (const field of ["title", "handle", "status", "descriptionHtml", "vendor", "productType"] as const)
           if (typeof input[field] === "string") product[field] = input[field] as string;
+        // Package 6's add: each image PROCESSING, the stamp of the picture its URL names.
+        const added = (variables.media as { originalSource: string; alt?: string }[] | undefined) ?? [];
+        for (const entry of added) {
+          const n = ++numbers;
+          const source = [...this.catalog.values()]
+            .flatMap((list) => [...list.values()])
+            .flatMap((p) => p.media)
+            .find((m) => m.url === entry.originalSource);
+          product.media.push({
+            id: `gid://shopify/MediaImage/${n}`,
+            alt: entry.alt ?? "",
+            status: "PROCESSING",
+            url: `https://cdn.shopify.com/s/files/1/added/files/image-${n}.jpg?v=1`,
+            width: source?.width ?? 640,
+            height: source?.height ?? 480,
+            fileSize: source?.fileSize ?? 500,
+            contentType: "IMAGE",
+            createdAt: this.now(),
+          });
+        }
         product.updatedAt = this.now();
         return {
           productUpdate: {
-            product: { ...this.core(product), media: { nodes: [] } },
+            product: {
+              ...this.core(product),
+              media: { nodes: product.media.slice(-5).map((m) => this.mediaNode(m)) },
+            },
             userErrors: [],
           },
         };
