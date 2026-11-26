@@ -20,6 +20,7 @@ import {
   type LivePublication,
   type PublicationChoice,
 } from "../domain/first-copy";
+import { holdKey, readHolds } from "../domain/guard-limits";
 import { DomainError, normalizeShop } from "../domain/guards";
 import { jobKeys, LANES } from "../domain/job-operations";
 import { PRODUCT_FIELD_NAMES, sameValue } from "../domain/product-merge";
@@ -519,10 +520,19 @@ export async function computeFigures(input: {
         goLive++;
     }
   }
-  // Rows Turn off left, and a second Start's trial links, are copied again too.
+  // Rows Turn off left, and a second Start's trial links, are copied again too: an
+  // ABANDONED row, and an UNLINKED one that Start does not link again because one of its
+  // two products is gone (a person deleted the copy after Turn off).
+  const bothExist = (link: (typeof index.links)[number]) => {
+    const sides = productSides(link, pair);
+    return SIDES.every(
+      (side) => !!sides[side].productGid && exists[side].has(sides[side].productGid!),
+    );
+  };
   const reused = index.links.filter(
     (link) =>
       (link.holdReason === "TURNED_OFF" && link.state === "ABANDONED") ||
+      (link.holdReason === "TURNED_OFF" && link.state === "UNLINKED" && !bothExist(link)) ||
       (!trialTag && link.state === "EXCLUDED" && link.holdReason === "TRIAL"),
   ).length;
   const variants = originShop
@@ -575,7 +585,8 @@ export async function computeFigures(input: {
           ...(await stockAt(shop, location.id, own)),
         });
   }
-  // Links made by hand, and rows Turn off left whose two products both still exist.
+  // Links made by hand, and rows Turn off left whose two products both still exist: a
+  // sample of 100 to show. Start links these, and the run's feed every other such row.
   const manualLinks: {
     linkId: string;
     fields: string[];
@@ -966,6 +977,14 @@ export async function startPair(actor: Actor, input: unknown) {
   if (figures.refusal) throw new DomainError("STORE_NOT_EMPTY", figures.refusal, 409);
   const second = automation.status === "ON" && !!automation.trialTag;
   refuseStart(automation, second);
+  // The whole catalog needs a preview of what remains with the tag cleared: one taken
+  // with the tag counts none of the trial's links in the new run's allowance.
+  if (second && figures.trialTag)
+    throw new DomainError(
+      "TRIAL_PREVIEW",
+      "Clear the trial tag and take a fresh preview of the whole catalog, then start it.",
+      409,
+    );
   const checks = await switchOnChecks(pair);
   if (!checks.ok)
     throw new DomainError("CHECKS_FAILED", checks.problems.join(" "), 409);
@@ -1047,6 +1066,29 @@ export async function startPair(actor: Actor, input: unknown) {
       throw new DomainError(
         "COPY_RUNNING",
         "A first copy is already running.",
+        409,
+      );
+    // Copies publish at the mapped locations the preview counted (5.2 step 3).
+    const mapped = await mappedLocations(tx, workspaceId, pair);
+    const previewed = figures.locations.mapped;
+    if (!mapped.length)
+      throw new DomainError(
+        "LOCATION_REQUIRED",
+        "Map at least one location in each store before starting.",
+        409,
+      );
+    if (
+      mapped.length !== previewed.length ||
+      mapped.some(
+        (location) =>
+          !previewed.some(
+            (seen) => seen.id === location.id && seen.A === location.A && seen.B === location.B,
+          ),
+      )
+    )
+      throw new DomainError(
+        "PREVIEW_STALE",
+        "The location map changed since the preview. Take a fresh preview.",
         409,
       );
     await revokeStandingConsents(
@@ -1149,7 +1191,8 @@ export async function startPair(actor: Actor, input: unknown) {
           allowance: Math.ceil(
             (figures.copy.products + figures.copy.reused) * (1 + PERCENT_DRIFT),
           ),
-          cursor: { phase: "snapshots", after: null },
+          // The feed first links again every row the preview's sample left out.
+          cursor: { phase: "relink", after: null },
         },
       },
     });
@@ -1226,7 +1269,17 @@ async function assertOwnerRun(automation: PairAutomation) {
     throw new DomainError("WRITES_DISABLED", "Writes are off on the server.", 409);
 }
 
-/** Retry failed (5.2 step 7): every FAILED link copies again with `copyRound + 1`, trigger owner. */
+/** The links Retry failed copies again. */
+const RETRYABLE: Prisma.ProductMappingWhereInput[] = [
+  { state: "FAILED" },
+  { state: "HELD", holdReason: "NEW_PRODUCTS" },
+];
+
+/**
+ * Retry failed (5.2 step 7): every FAILED link, and every link a first copy's allowance
+ * held (HELD, NEW_PRODUCTS), copies again with `copyRound + 1`, trigger owner. The
+ * allowance's rows are resolved, and its hold lifted once it names none of its links.
+ */
 export async function retryFailed(actor: Actor) {
   return serial(async (tx) => {
     const { automation, pair, workspaceId, now } = await ownerPair(actor, tx);
@@ -1235,11 +1288,30 @@ export async function retryFailed(actor: Actor) {
     const failed = await tx.productMapping.findMany({
       where: {
         workspaceId,
-        state: "FAILED",
+        OR: RETRYABLE,
         sourceShopDomain: { in: shops },
         targetShopDomain: { in: shops },
       },
     });
+    const released = failed.filter((link) => link.state === "HELD").map((link) => link.id);
+    if (released.length) {
+      await tx.syncConflict.updateMany({
+        where: { workspaceId, code: "NEW_PRODUCTS", status: "OPEN", resourceId: { in: released } },
+        data: { status: "RESOLVED", resolvedAt: now, resolution: "RETRY", resolvedBy: actorKey(actor) },
+      });
+      const holds = readHolds(automation.holds);
+      for (const side of SIDES) {
+        const key = holdKey("NEW_PRODUCTS", side);
+        if (!holds[key]) continue;
+        const links = (holds[key].links ?? []).filter((id) => !released.includes(id));
+        if (links.length) holds[key] = { ...holds[key], links };
+        else delete holds[key];
+      }
+      await tx.pairAutomation.update({
+        where: { id: automation.id },
+        data: { holds: holds as Prisma.InputJsonObject },
+      });
+    }
     for (const link of failed) {
       const sides = productSides(link, pair);
       const from = ((link.originSide as Side | null) ??
@@ -1251,6 +1323,7 @@ export async function retryFailed(actor: Actor) {
           copyRound: link.copyRound + 1,
           lastError: null,
           copyStartedAt: null,
+          holdReason: null,
         },
       });
       await queueCopy(tx, {
@@ -1286,7 +1359,7 @@ export async function copyStatus(workspaceId: string) {
   const [counts, now, failedLinks] = await Promise.all([
     runCounts(run.id),
     databaseNow(),
-    prisma.productMapping.count({ where: { workspaceId, state: "FAILED" } }),
+    prisma.productMapping.count({ where: { workspaceId, OR: RETRYABLE } }),
   ]);
   // Before the feed has linked everything, the preview's count is the total.
   const previewed = asObject(run.counts).previewed;

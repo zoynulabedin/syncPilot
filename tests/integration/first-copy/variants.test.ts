@@ -38,10 +38,18 @@ const WRITES = new Set([
   "SyncPilotTagsAdd",
   "SyncPilotTagsRemove",
 ]);
+/** Writes since `from` (an index into the fake's calls), to one shop or both. */
+let from = 0;
 const writes = (shop?: string) =>
-  fake.catalogCalls.filter(
-    (call) => WRITES.has(call.operation) && (!shop || call.shop === shop),
-  );
+  fake.catalogCalls
+    .slice(from)
+    .filter((call) => WRITES.has(call.operation) && (!shop || call.shop === shop));
+/** The copy is on sale: PRODUCT_PUBLISH has lifted its draft (5.2 h); later writes count. */
+async function published(d: Driver, shop: string, id: string) {
+  await d.run(10 * MINUTE, () => fake.get(shop, id)?.status === "ACTIVE");
+  expect(fake.get(shop, id)!.status).toBe("ACTIVE");
+  from = fake.catalogCalls.length;
+}
 const passes = (linkId: string) =>
   prisma.syncJob.count({
     where: { linkId, operation: "PRODUCT_PASS", status: "SUCCEEDED" },
@@ -50,6 +58,7 @@ const passes = (linkId: string) =>
 describe.skipIf(!process.env.TEST_DATABASE_URL)("variants of copied products", () => {
   const clock = useSimulatedClock();
   beforeEach(() => {
+    from = 0;
     fake.reset();
     switches({ SYNC: true, INVENTORY: true, AUTOMATIC: true, DELETE: true });
   });
@@ -79,6 +88,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("variants of copied products", (
     await untilCopied(d);
     const link = await linkOf(f, hat.id);
     const copy = (await copyOf(f, hat.id))!;
+    await published(d, f.b, copy.id);
     expect(copy.variants.map((v) => v.barcodes)).toEqual(hat.variants.map((v) => v.barcodes));
     // Each row's bases are package 5's VariantBase, every field and the option values.
     const rows = await prisma.variantMapping.findMany({ where: { productMappingId: link.id } });
@@ -111,6 +121,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("variants of copied products", (
     await untilCopied(d);
     const link = await linkOf(f, hat.id);
     const copy = (await copyOf(f, hat.id))!;
+    await published(d, f.b, copy.id);
     // A variant added in the origin is created in the copy, once.
     const xl = fake.addVariant(f.a, hat.id, { size: "XL", sku: "HAT-XL", price: "14.00" });
     await fake.deliverProduct(f.a, fake.get(f.a, hat.id)!);

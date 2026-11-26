@@ -460,6 +460,12 @@ export async function turnOffRows(
         deleteGatesOpenAtSeen: null,
       },
     });
+  // No link of the pair copies any more, so none claims a SKU (5.1).
+  await tx.$executeRaw`
+    DELETE FROM "SkuClaim" c USING "ProductMapping" m
+    WHERE m.id = c."productMappingId" AND m."workspaceId" = ${automation.workspaceId}
+      AND m."sourceShopDomain" IN (${Prisma.join(shops)})
+      AND m."targetShopDomain" IN (${Prisma.join(shops)})`;
   // Set-based: a large catalog binds no list of ids.
   const keys = await retirePairKeys(tx, pair.id, now);
   const jobs = await tx.syncJob.updateMany({

@@ -43,6 +43,8 @@ export const IN_FLIGHT_MS = 60_000;
 export const IN_FLIGHT_RETRY_MS = 5_000;
 /** One copy covers a person still adding variants (5.3 step 4). */
 export const SETTLE_MS = 30_000;
+/** How often a product waiting for a running first copy's feed looks again. */
+const FEED_WAIT_MS = 60_000;
 const HELD_BY_ROW = ["SKU_AMBIGUOUS", "DUPLICATE_SKU_CROSS", "ORPHAN_MARKER"];
 
 /** Test-only crash point after the link's transaction. Never set outside tests. */
@@ -163,6 +165,18 @@ async function runNewProduct(
     },
   });
   if (holder) return finish("LINKED", { link: holder.id }, holder.id);
+  // While a first copy runs, an origin product in its snapshot waits for the feed, which
+  // links it (5.3); a job queued before Start waits here as the scheduler would.
+  const running = await prisma.firstCopyRun.count({
+    where: { workspaceId: job.workspaceId, status: "RUNNING", originShop: payload.shop },
+  });
+  if (
+    running &&
+    (await prisma.productSnapshot.count({
+      where: { shopDomain: payload.shop, productGid: payload.gid },
+    }))
+  )
+    return rescheduleJob(job, workerId, FEED_WAIT_MS, "WAITS_FOR_FEED");
   // An OPEN row holds the product, unless this is the owner's answer to it.
   if (!payload.treatAsNew && !payload.copyAnyway) {
     const held = await prisma.syncConflict.count({
