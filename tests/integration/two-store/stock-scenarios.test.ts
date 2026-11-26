@@ -499,4 +499,19 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)("named stock scenarios", () => {
       fake.reset();
     }
   });
+
+  it("a read lagging 90 s behind the app's own write is not counted as an edit: one write, 95/95", async () => {
+    const w = await world(clock);
+    await w.addKey(100);
+    fake.store(w.f.a).readLagMs = 90 * SECOND;
+    fake.store(w.f.b).readLagMs = 90 * SECOND;
+    w.sell("A", 5);
+    // B's reads show its 100 from before the write for 90 s, longer than the three
+    // stale tries and the second look. Counted, that 100 undid the write and the
+    // stores swapped writes until the run ended, at [90,100], [110,90] or [105,95].
+    expect(await settled(w, 10 * MINUTE)).toEqual([95, 95]);
+    expect(w.writes()).toBe(1);
+    expect(await w.events("OBSERVED_EDIT")).toHaveLength(0);
+    expect(await w.invariants()).toEqual([]);
+  });
 });

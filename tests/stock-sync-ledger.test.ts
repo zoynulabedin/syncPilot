@@ -142,6 +142,68 @@ describe("Observe (4.2)", () => {
     expect(last.side).toMatchObject({ staleTries: 0, signalUpdatedAt: null });
   });
 
+  it("never counts a read older than its own write that shows another number, within the look-back, whatever the tries", () => {
+    // B wrote 100 to 95 30 s ago; reads lagging 90 s still show 100 from before it.
+    const wrote = {
+      seen: 95,
+      lastWriteFrom: 100,
+      lastWriteAt: at(-30_000),
+      lastWriteCreatedAt: at(-30_000),
+    };
+    const key = { ...key0, agreed: 95 };
+    const lagging = observe({
+      key,
+      // The three tries and the second look are spent: this read used to be counted.
+      side: side({ ...wrote, staleTries: 3, lookedAt: 100 }),
+      read: value(100, 0, at(-120_000)),
+    });
+    expect(lagging.outcome).toBe("STALE");
+    expect(lagging.key.agreed).toBe(95);
+    expect(lagging.events).toEqual([]);
+    expect(lagging.side).toMatchObject({
+      seen: 95,
+      needRead: true,
+      readSeq: 0n,
+      lastWriteCreatedAt: at(-30_000),
+    });
+    expect(lagging.side.readNotBefore).toEqual(at(5000));
+    // A read that has caught up with the write is believed.
+    expect(
+      observe({ key, side: side(wrote), read: value(95, 0, at(-30_000)) })
+        .outcome,
+    ).toBe("UNCHANGED");
+    // A read older than the write that shows `seen` keeps the three tries.
+    expect(
+      observe({
+        key,
+        side: side({ ...wrote, staleTries: 3 }),
+        read: value(95, 0, at(-120_000)),
+      }).outcome,
+    ).toBe("UNCHANGED");
+    // Past the look-back the three tries decide again, so the wait has an end.
+    expect(
+      observe({
+        key,
+        side: side({
+          ...wrote,
+          lastWriteAt: at(-6 * 60_000),
+          lastWriteCreatedAt: at(-6 * 60_000),
+          staleTries: 3,
+        }),
+        read: value(100, 0, at(-7 * 60_000)),
+      }).outcome,
+    ).toBe("ACCEPTED");
+    // With the stale check off (T12), this is off too.
+    expect(
+      observe({
+        key,
+        side: side(wrote),
+        read: value(100, 0, at(-120_000)),
+        size: size({ limits: { ...DEFAULT_STOCK_LIMITS, staleTries: 0 } }),
+      }).outcome,
+    ).toBe("SECOND_LOOK");
+  });
+
   it("counts an order since a side came back at its anchor, then takes the store's number", () => {
     const result = observe({
       side: side({ needsAnchor: true, status: "UNTRACKED" }),

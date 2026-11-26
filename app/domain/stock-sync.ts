@@ -470,6 +470,25 @@ export function applyRead(input: ObserveInput): ObserveResult {
   s.lastRead = v;
   const olderThan = (at: Date | null) =>
     !!t && !!at && wholeSeconds(t) < wholeSeconds(at);
+  // A read older than this side's own last write shows the store before that write
+  // landed, so a number other than `seen` there is the write not yet visible, never a
+  // change after it. Counted, it undoes the write in the ledger and writes the other
+  // store for nothing, whose own reads then do the same: under read lag longer than
+  // the three tries and the second look (about 20 s) the stores swap writes and end
+  // apart. So within the own-write look-back such a read waits for a newer one,
+  // whatever the tries. The look-back bounds the wait, and the stale check turned off
+  // (staleTries 0) turns this off too.
+  if (
+    limits.staleTries > 0 &&
+    olderThan(s.lastWriteCreatedAt) &&
+    v !== s.seen &&
+    !!s.lastWriteAt &&
+    now.getTime() - s.lastWriteAt.getTime() <= limits.ownWriteLookBackMs
+  ) {
+    s.needRead = true;
+    s.readNotBefore = later(s.readNotBefore, plus(now, limits.rereadMs));
+    return result("STALE");
+  }
   if (olderThan(s.lastWriteCreatedAt) || olderThan(s.signalUpdatedAt)) {
     if (s.staleTries < limits.staleTries) {
       s.staleTries += 1;
