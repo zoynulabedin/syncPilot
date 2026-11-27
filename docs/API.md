@@ -2,7 +2,7 @@
 
 These are the implemented React Router loaders and form actions. The `/api/...` paths in the master specification are design proposals; this release does not expose a generic token-bearing GraphQL proxy or a second public REST API.
 
-All `/app` loaders and actions first call the official Shopify `authenticate.admin(request)`, then consume the verified shop's and user's request budgets. Authenticated data is scoped to the current shop, or to an active workspace and verified two-store pair. Management actions additionally require a verified Shopify store owner; a few read-only preparation actions also accept `OPERATOR` staff. Actions use server-side services; hiding a button is not the authorization check.
+All `/app` loaders and actions first call the official Shopify `authenticate.admin(request)`, then consume the verified shop's and user's request budgets. Authenticated data is scoped to the current shop, or to an active workspace and verified two-store pair. Management actions additionally require a verified Shopify store owner; a few read-only preparation actions also accept `OPERATOR` staff. With `STAFF_CAN_MANAGE=true` on the server, every staff member Shopify signs in counts as a store owner below; the header then says "Staff, can manage". Actions use server-side services; hiding a button is not the authorization check.
 
 ## Browser contract
 

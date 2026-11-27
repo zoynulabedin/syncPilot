@@ -64,10 +64,14 @@ function whoIs(user?: {
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   const { session } = await authenticate.admin(request);
+  const user = session.onlineAccessInfo?.associated_user;
+  const owner = requireActor({ session }).role === "OWNER";
   return {
     shop: session.shop,
-    person: whoIs(session.onlineAccessInfo?.associated_user),
-    owner: requireActor({ session }).role === "OWNER",
+    person: whoIs(user),
+    owner,
+    // Staff given an owner's powers by STAFF_CAN_MANAGE, so the label stays true.
+    staffManages: owner && user?.account_owner !== true,
     otherStores: await signIn.otherStores(request, session.shop),
   };
 };
@@ -98,7 +102,8 @@ function SignOut() {
 }
 
 export default function App() {
-  const { shop, person, owner, otherStores } = useLoaderData<typeof loader>();
+  const { shop, person, owner, staffManages, otherStores } =
+    useLoaderData<typeof loader>();
   const navigation = useNavigation();
 
   return (
@@ -123,7 +128,11 @@ export default function App() {
           </span>
           <span className="sp-current-person" title="Signed in as">
             {person && `${person} · `}
-            {owner ? "Store owner" : "Staff"}
+            {owner
+              ? staffManages
+                ? "Staff, can manage"
+                : "Store owner"
+              : "Staff"}
           </span>
           <SignOut />
         </header>

@@ -16,9 +16,23 @@ type AuthResult = {
   };
 };
 
+/**
+ * STAFF_CAN_MANAGE=true gives every staff member Shopify signs in to SyncPilot what a
+ * store owner may do here: pairing, mappings, Watch only, Start and approvals. Shopify
+ * still decides which staff may open the app at all. Off, only the store owner may.
+ */
+export function staffCanManage(
+  env: Record<string, string | undefined> = process.env,
+) {
+  return env.STAFF_CAN_MANAGE === "true";
+}
+
 // Caller must first obtain this object through Shopify authenticate.admin(request).
 // A session-token subject alone proves identity, not store-owner authority.
-export function requireActor(auth: AuthResult): Actor {
+export function requireActor(
+  auth: AuthResult,
+  env: Record<string, string | undefined> = process.env,
+): Actor {
   if (!auth?.session?.shop)
     throw new DomainError(
       "UNAUTHENTICATED",
@@ -27,7 +41,10 @@ export function requireActor(auth: AuthResult): Actor {
     );
   const user = auth.session.onlineAccessInfo?.associated_user;
   const userId = user?.id ?? auth.session.userId;
-  const owner = user?.account_owner === true && user?.id !== undefined;
+  // Only a person Shopify named in a sign-in, never a store's offline session.
+  const owner =
+    user?.id !== undefined &&
+    (user.account_owner === true || staffCanManage(env));
   return {
     shop: normalizeShop(auth.session.shop),
     userId: userId === undefined ? "unknown" : String(userId),

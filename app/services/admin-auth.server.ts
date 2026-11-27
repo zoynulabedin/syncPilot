@@ -16,7 +16,7 @@ import { DomainError, normalizeShop } from "../domain/guards";
 import { storePath } from "../domain/store-binding";
 import { SyncError } from "../domain/sync";
 import { INSTALLATION_CHECK_QUERY } from "../domain/sync-operations";
-import { requireActor } from "./authorization.server";
+import { requireActor, staffCanManage } from "./authorization.server";
 import { ensureInstallation } from "./control-plane.server";
 import {
   endFormerOwnerAuthority,
@@ -633,7 +633,10 @@ export function createAdminAuth({
     // that leaves it out signs them in as staff, which is safe for what this session
     // may do, and is no reason to undo anything: ending an owner cannot be reversed.
     const said = session.onlineAccessInfo?.associated_user?.account_owner;
-    if (said === false) await endFormerOwnerAuthority(actor.shop, actor.userId);
+    // While staff may manage, staff keep what they approved here; once that is turned
+    // off, their next sign-in ends it as it would a former owner's.
+    if (said === false && !staffCanManage())
+      await endFormerOwnerAuthority(actor.shop, actor.userId);
     const previous = await sessionIdFor(request, session.shop);
     await prisma.session.deleteMany({
       where: {

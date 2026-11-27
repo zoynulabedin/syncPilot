@@ -117,6 +117,7 @@ describe("the dashboard's frame", () => {
       shop,
       person: "Ada L.",
       owner: true,
+      staffManages: false,
       otherStores: [],
     });
     const html = await render(() => page);
@@ -128,6 +129,26 @@ describe("the dashboard's frame", () => {
     const staff = await render(() => frame({ owner: false }));
     expect(staff).toContain("Staff");
     expect(staff).not.toContain("Store owner");
+  });
+
+  it("names staff who may manage as staff, not as the store owner", async () => {
+    vi.stubEnv("STAFF_CAN_MANAGE", "true");
+    try {
+      const page = await signedInAs({
+        id: 102,
+        first_name: "Bo",
+        account_owner: false,
+      });
+      expect(page).toMatchObject({ owner: true, staffManages: true });
+      const html = await render(() => page);
+      expect(html).toContain("Staff, can manage");
+      expect(html).not.toContain("Store owner");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(
+      await signedInAs({ id: 102, first_name: "Bo", account_owner: false }),
+    ).toMatchObject({ owner: false, staffManages: false });
   });
 
   it.each([

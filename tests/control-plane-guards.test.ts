@@ -98,6 +98,37 @@ describe("owner authority and write switches", () => {
       ),
     ).toThrow();
   });
+  it("lets named staff manage only while STAFF_CAN_MANAGE is exactly true", () => {
+    const staff = {
+      session: {
+        shop: "a.myshopify.com",
+        onlineAccessInfo: {
+          associated_user: { id: 456, account_owner: false },
+        },
+      },
+    };
+    expect(requireActor(staff, { STAFF_CAN_MANAGE: "true" })).toEqual({
+      shop: "a.myshopify.com",
+      userId: "456",
+      role: "OWNER",
+    });
+    expect(() =>
+      requireOwner(requireActor(staff, { STAFF_CAN_MANAGE: "true" })),
+    ).not.toThrow();
+    for (const value of [undefined, "false", "TRUE", "1"])
+      expect(requireActor(staff, { STAFF_CAN_MANAGE: value }).role).toBe(
+        "VIEWER",
+      );
+    // Still never a session Shopify named no person in.
+    for (const session of [
+      { shop: "a.myshopify.com" },
+      { shop: "a.myshopify.com", userId: 999, accountOwner: true },
+      { shop: "a.myshopify.com", onlineAccessInfo: { associated_user: {} } },
+    ])
+      expect(() =>
+        requireOwner(requireActor({ session }, { STAFF_CAN_MANAGE: "true" })),
+      ).toThrow();
+  });
   it("requires both explicit inventory and general write gates", () => {
     expect(() => assertWriteGates(false, {})).toThrow();
     expect(() =>
