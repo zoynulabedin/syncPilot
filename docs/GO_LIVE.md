@@ -21,7 +21,12 @@ For each dev store (Quickstart and Rankup):
 
    The example already has the final scopes, the `inventory_items/update` webhook and the `sync_id` metafield definition, and `embedded = false`.
 3. Run `shopify app deploy --config <store>`.
-4. Install the app from that store's own install link, and approve its scopes.
+4. Give the app an IP allowlist. In the Dev Dashboard, open the app, then **Settings → IP allowlist → Manage**:
+   - Enter the server's public IP address. Run the test, turn on **Enforce IP allowlist**, and save.
+   - Since 20 November 2026, Shopify refuses to install a custom app on a store outside your organization without one.
+   - From 1 January 2027, every app already installed outside your organization needs one too.
+   - With enforcement on, the app's tokens work only from the server, so run the contract script in the worker container.
+5. Install the app from that store's own install link, and approve its scopes.
 
 The existing `shopify.app.toml` (client ID starting `9e4f`) has `embedded = true` and only five scopes. Do not use it for the two-way sync.
 
